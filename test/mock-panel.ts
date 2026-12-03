@@ -44,6 +44,8 @@ export interface MockOptions {
   modrinth?: Record<string, { title: string; versions: MarketVersion[] }>;
   hangar?: Record<string, { name: string; versions: MarketVersion[] }>;
   /** sha512 of an installed jar -> Modrinth version info (for /version_files and /version_files/update). */
+  /** Spiget: resource id -> resource. */
+  spiget?: Record<string, { name: string; version: string; bytes: Uint8Array; premium?: boolean; external?: boolean; tested?: string[] }>;
   /** GeyserMC download API: project -> latest build (spigot download). */
   geysermc?: Record<string, { version: string; build: number; bytes: Uint8Array; badHash?: boolean }>;
   modrinthByHash?: Record<string, { current: { id: string; project_id: string; version_number: string }; latest?: { id: string; project_id: string; version_number: string } }>;
@@ -122,6 +124,21 @@ export async function startMockPanel(opts: MockOptions) {
       }
       return send(res, 200, { project_id: m[1], project_name: m[1] === 'floodgate' ? 'Floodgate' : 'Geyser', version: g.version, build: g.build,
         downloads: { spigot: { name: `${m[1]}-spigot.jar`, sha256: g.badHash ? '00'.repeat(32) : createHash('sha256').update(g.bytes).digest('hex') } } });
+    }
+    // Spiget (SpigotMC mirror): resource, search, latest version, download.
+    m = /^\/spiget\/v2\/(?:resources\/(\d+)(\/versions\/latest|\/download)?|search\/resources\/([^/]+))$/.exec(p);
+    if (m) {
+      const all = Object.entries(opts.spiget ?? {}).map(([id, r]) => ({ id: Number(id), ...r }));
+      const meta = (r: (typeof all)[number]) => ({ id: r.id, name: r.name, premium: !!r.premium, external: !!r.external, file: { type: '.jar' }, testedVersions: r.tested ?? [] });
+      if (m[3]) return send(res, 200, all.filter((r) => r.name.toLowerCase().includes(decodeURIComponent(m![3]!).toLowerCase())).map(meta));
+      const r = all.find((x) => x.id === Number(m![1]));
+      if (!r) return send(res, 404, {});
+      if (m[2] === '/versions/latest') return send(res, 200, { name: r.version });
+      if (m[2] === '/download') {
+        res.writeHead(200, { 'content-type': 'application/java-archive' });
+        return res.end(r.bytes);
+      }
+      return send(res, 200, meta(r));
     }
     m = /^\/cdn\/(.+)$/.exec(p);
     if (m) {

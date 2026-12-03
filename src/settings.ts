@@ -9,8 +9,8 @@ import { z } from 'zod';
 import { ConfigError } from './config.ts';
 
 export const OverrideSchema = z.object({
-  source: z.enum(['modrinth', 'hangar', 'manual', 'ignore']),
-  project: z.string().max(100).optional().describe('Modrinth slug/id or Hangar slug (for source modrinth/hangar)'),
+  source: z.enum(['modrinth', 'hangar', 'spigotmc', 'manual', 'ignore']),
+  project: z.string().max(100).optional().describe('Modrinth slug/id, Hangar slug or SpigotMC resource id (for those sources)'),
   url: z.string().url().optional().describe('Where to get updates manually (store page)'),
   note: z.string().max(300).optional(),
 });

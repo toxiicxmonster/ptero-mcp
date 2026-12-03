@@ -1,4 +1,4 @@
-// Resolve and download addons from Modrinth, Hangar, or GeyserMC's official download API (Geyser and Floodgate
+// Resolve and download addons from Modrinth, Hangar, SpigotMC (through Spiget; free resources, no hash) or GeyserMC (Geyser and Floodgate
 // only) ONLY. No arbitrary URLs: the download host must be on the allowlist, and the file hash the source's
 // API reports must match.
 
@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { GuardError, safeJarName } from './guards.ts';
 import { COMPATIBLE_LOADERS, type Platform } from './platform.ts';
 
-export type Source = 'modrinth' | 'hangar' | 'geysermc';
+export type Source = 'modrinth' | 'hangar' | 'geysermc' | 'spigotmc';
 
 /** GeyserMC projects we may fetch from download.geysermc.org, and their Hangar slugs (used for MC-version metadata). */
 export const GEYSERMC_PROJECTS: Record<string, string> = { geyser: 'Geyser', floodgate: 'Floodgate' };
@@ -15,6 +15,7 @@ export interface MarketplaceOptions {
   modrinthApi?: string;
   hangarApi?: string;
   geysermcApi?: string;
+  spigetApi?: string;
   allowedDownloadHosts?: string[];
   timeoutMs?: number;
   maxBytes?: number;
@@ -29,7 +30,8 @@ export interface ResolvedAddon {
   fileName: string;
   url: string;
   size?: number;
-  hash: { algorithm: 'sha512' | 'sha1' | 'sha256'; value: string };
+  /** Missing only for SpigotMC, which publishes no file hashes: such installs are labelled UNVERIFIED. */
+  hash?: { algorithm: 'sha512' | 'sha1' | 'sha256'; value: string };
   loaders: string[];
   gameVersions: string[];
   requiredDependencies: string[];
@@ -39,13 +41,15 @@ const DEFAULTS = {
   modrinthApi: 'https://api.modrinth.com/v2',
   hangarApi: 'https://hangar.papermc.io/api/v1',
   geysermcApi: 'https://download.geysermc.org/v2',
-  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io', 'download.geysermc.org'],
+  spigetApi: 'https://api.spiget.org/v2',
+  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io', 'download.geysermc.org', 'api.spiget.org', 'cdn.spiget.org'],
 };
 
 export class Marketplace {
   private readonly modrinthApi: string;
   private readonly hangarApi: string;
   private readonly geysermcApi: string;
+  private readonly spigetApi: string;
   private readonly allowedHosts: Set<string>;
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
@@ -54,6 +58,7 @@ export class Marketplace {
     this.modrinthApi = opts.modrinthApi ?? DEFAULTS.modrinthApi;
     this.hangarApi = opts.hangarApi ?? DEFAULTS.hangarApi;
     this.geysermcApi = opts.geysermcApi ?? DEFAULTS.geysermcApi;
+    this.spigetApi = opts.spigetApi ?? DEFAULTS.spigetApi;
     this.allowedHosts = new Set(opts.allowedDownloadHosts ?? DEFAULTS.allowedDownloadHosts);
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.maxBytes = opts.maxBytes ?? 100 * 1024 * 1024;
@@ -64,14 +69,14 @@ export class Marketplace {
    * Throws GuardError when the project exists but no version matches.
    */
   async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: Source } = {}): Promise<ResolvedAddon> {
-    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(project)) throw new GuardError('Project must be a Modrinth or Hangar slug (letters, digits, - _ .).');
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(project)) throw new GuardError('Project must be a Modrinth/Hangar slug, a SpigotMC resource name or id (letters, digits, - _ .).');
     const loaders = COMPATIBLE_LOADERS[platform];
     if (loaders.length === 0) throw new GuardError(`Refused: the server platform is "${platform}", which cannot load plugins or mods.`);
     if (!mcVersion) throw new GuardError('Refused: the Minecraft version could not be detected, so compatibility cannot be checked.');
 
     const geyser = GEYSERMC_PROJECTS[project.toLowerCase()] !== undefined;
     // Geyser/Floodgate: GeyserMC's own site first (it has the newest builds), then the marketplaces.
-    const sources: Source[] = opts.source ? [opts.source] : geyser ? ['geysermc', 'modrinth', 'hangar'] : ['modrinth', 'hangar'];
+    const sources: Source[] = opts.source ? [opts.source] : geyser ? ['geysermc', 'modrinth', 'hangar'] : ['modrinth', 'hangar', 'spigotmc'];
     const notFound: string[] = [];
     let incompatible: GuardError | undefined;
     for (const source of sources) {
@@ -83,8 +88,13 @@ export class Marketplace {
         if (opts.source === 'geysermc') throw new GuardError('Refused: GeyserMC downloads are only used for the latest Geyser/Floodgate on Paper/Spigot servers.');
         continue;
       }
+      if (source === 'spigotmc' && !loaders.includes('spigot')) {
+        if (opts.source === 'spigotmc') throw new GuardError(`Refused: SpigotMC only hosts Spigot/Paper plugins; this server is ${platform}.`);
+        continue;
+      }
       try {
-        const r = source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version)
+        const r = source === 'spigotmc' ? await this.resolveSpigot(project, opts.version)
+          : source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version)
           : source === 'hangar' ? await this.resolveHangar(project, mcVersion, opts.version)
           : await this.resolveGeyserMC(project.toLowerCase(), mcVersion);
         if (r) return r;
@@ -96,6 +106,36 @@ export class Marketplace {
       }
     }
     throw incompatible ?? new GuardError(`Project "${project}" was not found on ${notFound.join(' or ')}.`);
+  }
+
+  /**
+   * A free SpigotMC resource through Spiget (the public SpigotMC API mirror), by resource id or exact name.
+   * SpigotMC publishes no file hash and its "tested versions" are typed in by authors, so the result is
+   * UNVERIFIED (no hash) and the tested versions are shown, not enforced. Premium and externally hosted
+   * resources are refused: they can only be downloaded by hand.
+   */
+  private async resolveSpigot(project: string, wanted?: string): Promise<ResolvedAddon | undefined> {
+    let res: any;
+    if (/^\d+$/.test(project)) res = await this.json(`${this.spigetApi}/resources/${project}`);
+    else {
+      const key = (s: string) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const hits = (await this.json(`${this.spigetApi}/search/resources/${encodeURIComponent(project)}?field=name&size=10&sort=-downloads`)) ?? [];
+      res = Array.isArray(hits) ? hits.find((h: any) => key(h.name) === key(project)) : undefined;
+    }
+    if (!res?.id) return undefined;
+    const page = `https://www.spigotmc.org/resources/${res.id}/`;
+    if (res.premium) throw new GuardError(`Refused: ${res.name} is a PREMIUM SpigotMC resource. Buy and download it yourself: ${page}`);
+    if (res.external || (res.file?.type && res.file.type !== '.jar')) throw new GuardError(`Refused: ${res.name} is not hosted on SpigotMC as a jar (it links elsewhere). Download it yourself: ${page}`);
+    const latest = await this.json(`${this.spigetApi}/resources/${res.id}/versions/latest`);
+    const version = String(latest?.name ?? '?');
+    if (wanted && wanted !== version) throw new GuardError(`Refused: SpigotMC downloads only offer the latest version of ${res.name} (${version}).`);
+    const base = String(res.name).replace(/[^A-Za-z0-9._-]+/g, '') || `spigot-${res.id}`;
+    return {
+      source: 'spigotmc', project: String(res.id), projectName: res.name, version, channel: 'release',
+      fileName: safeJarName(`${base}-${version.replace(/[^A-Za-z0-9._-]+/g, '')}.jar`),
+      url: `${this.spigetApi}/resources/${res.id}/download`, loaders: ['spigot', 'paper'],
+      gameVersions: Array.isArray(res.testedVersions) ? res.testedVersions : [], requiredDependencies: [],
+    };
   }
 
   /**
@@ -192,6 +232,10 @@ export class Marketplace {
     if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
     const bytes = res.body as Uint8Array;
     if (bytes.length > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
+    if (!addon.hash) {
+      if (addon.source !== 'spigotmc') throw new GuardError(`Refused: ${addon.source} did not provide a file hash.`);
+      return bytes; // SpigotMC: no published hash; planInstall checks it is a real plugin jar and the preview says UNVERIFIED.
+    }
     const actual = createHash(addon.hash.algorithm).update(bytes).digest('hex');
     if (actual.toLowerCase() !== addon.hash.value.toLowerCase()) {
       throw new GuardError(`Refused: ${addon.hash.algorithm} of the downloaded file does not match the hash ${addon.source} reports.`);

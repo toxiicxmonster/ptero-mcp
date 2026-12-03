@@ -66,7 +66,8 @@ test('classifyUrl', () => {
   assert.deepEqual(classifyUrl('https://hangar.papermc.io/EssentialsX/Essentials'), { source: 'hangar', project: 'Essentials', site: 'Hangar' });
   assert.equal(classifyUrl('https://builtbybit.com/resources/x.1/').paid, true);
   assert.equal(classifyUrl('https://polymart.org/resource/x.1').paid, true);
-  assert.equal(classifyUrl('https://www.spigotmc.org/resources/x.1/').paid, 'maybe');
+  assert.deepEqual(classifyUrl('https://www.spigotmc.org/resources/x.1/'), { source: 'spigotmc', project: '1', site: 'SpigotMC' });
+  assert.equal(classifyUrl('https://www.spigotmc.org/threads/x.5/').paid, 'maybe');
   assert.deepEqual(classifyUrl(undefined), {});
 });
 
@@ -131,8 +132,9 @@ test('check_updates + update_addons end to end on staging, with Discord notify',
   });
   try {
     const report = JSON.parse((await h.call('check_updates', { notify: true })).text);
-    // manual: server software, AdvancedEnchantments (paid), DeluxeCombat (SpigotMC), ExamplePlugin (not installed here, no link)
-    assert.match(report.summary, /1 auto-updatable.*4 need a manual update \(1 paid\)/);
+    // auto: EssentialsX (Modrinth link), DeluxeCombat (SpigotMC resource link, via Spiget)
+    // manual: server software, AdvancedEnchantments (paid), ExamplePlugin (not installed here, no link)
+    assert.match(report.summary, /2 auto-updatable.*3 need a manual update \(1 paid\)/);
     assert.equal(report.notification, 'sent to Discord');
     assert.equal(h.mock.webhooks.length, 1);
     assert.match(h.mock.webhooks[0]!, /AdvancedEnchantments\*\* 💰 PAID/);

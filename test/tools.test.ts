@@ -329,3 +329,33 @@ test('set_server_property: owner setting, allowlisted keys only, live preview th
     await h.close();
   }
 });
+
+test('SpigotMC via Spiget: free plugin jars install as UNVERIFIED; premium, external and non-plugin files are refused', async () => {
+  const staging = paper('S');
+  const vote = makeZip({ 'plugin.yml': 'name: VotingPlugin\nversion: 7.1.1\nmain: com.bencodez.votingplugin.VotingPluginMain\n' });
+  const h = await setup({
+    servers: { live0001: paper('L'), stag0001: staging },
+    spiget: {
+      15358: { name: 'VotingPlugin', version: '7.1.1', bytes: vote, tested: ['1.20', '1.21'] },
+      111: { name: 'Shiny Premium', version: '2.0', bytes: vote, premium: true },
+      222: { name: 'Elsewhere', version: '1.0', bytes: vote, external: true },
+      333: { name: 'NotAPlugin', version: '1.0', bytes: makeZip({ 'readme.txt': 'hi' }) },
+    },
+  });
+  try {
+    const r = await h.call('install_addon', { project: 'VotingPlugin' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /from spigotmc/);
+    assert.match(r.text, /UNVERIFIED/);
+    assert.ok(staging.files.has('/plugins/VotingPlugin-7.1.1.jar'));
+
+    const prem = await h.call('install_addon', { project: '111' });
+    assert.equal(prem.isError, true);
+    assert.match(prem.text, /PREMIUM/);
+    assert.match((await h.call('install_addon', { project: '222' })).text, /not hosted on SpigotMC/);
+    assert.match((await h.call('install_addon', { project: '333' })).text, /not a Paper\/Bukkit plugin jar/);
+    assert.ok(!staging.files.has('/plugins/NotAPlugin-1.0.jar'));
+  } finally {
+    await h.close();
+  }
+});

@@ -2,9 +2,10 @@
 // planInstall() only reads (marketplace + server); applyInstall() writes and must run inside a guarded,
 // audited mutation (tools.ts mutate() or the dashboard's equivalent).
 
+import { createHash } from 'node:crypto';
 import { readAddon, type AddonInfo } from './addons.ts';
 import { GuardError } from './guards.ts';
-import type { Marketplace, ResolvedAddon } from './marketplace.ts';
+import type { Marketplace, ResolvedAddon, Source } from './marketplace.ts';
 import type { Panel } from './panel.ts';
 import { addonDirFor, type PlatformInfo } from './platform.ts';
 
@@ -23,13 +24,16 @@ export async function planInstall(
   platform: PlatformInfo,
   existingByDir: { plugins?: AddonInfo[]; mods?: AddonInfo[] },
   project: string,
-  opts: { version?: string; source?: 'modrinth' | 'hangar' } = {},
+  opts: { version?: string; source?: Source } = {},
 ): Promise<InstallPlan> {
   const dir = addonDirFor(platform.platform);
   if (!dir) throw new GuardError(`Refused: detected platform is "${platform.platform}", which has no plugins/ or mods/ folder to install into.`);
   const resolved = await market.resolve(project, platform.platform, platform.mcVersion, opts);
   const bytes = await market.download(resolved);
   const info = readAddon(`${dir}/${resolved.fileName}`, bytes);
+  if (!resolved.hash && info.kind !== 'paper-plugin' && info.kind !== 'bukkit-plugin') {
+    throw new GuardError(`Refused: the file SpigotMC served for ${resolved.projectName} is not a Paper/Bukkit plugin jar.`);
+  }
   const existing = existingByDir[dir] ?? [];
   const target = `${dir}/${resolved.fileName}`;
   const same = existing.find((a) => (a.id === info.id || a.file === target) && a.version === info.version);
@@ -40,7 +44,9 @@ export async function planInstall(
 export function describePlan(p: InstallPlan, serverName: string, backupFirst: boolean): string {
   return [
     `${p.resolved.projectName} ${p.resolved.version}${p.resolved.channel && p.resolved.channel !== 'release' ? ` (${p.resolved.channel.toUpperCase()}: no stable release supports this server)` : ''} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${serverName}`,
-    `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`,
+    p.resolved.hash
+      ? `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`
+      : `UNVERIFIED: SpigotMC publishes no file hash (downloaded sha256: ${createHash('sha256').update(p.bytes).digest('hex').slice(0, 16)}…). Author-tested versions: ${p.resolved.gameVersions.slice(-4).join(', ') || 'none listed'} (not checked against this server).`,
     p.replaces.length ? `Replaces (moved to ${p.dir}/disabled/): ${p.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : 'Replaces: nothing',
     p.resolved.requiredDependencies.length ? `Required dependencies (not installed automatically): ${p.resolved.requiredDependencies.join(', ')}` : '',
     backupFirst ? 'A full backup is created first; nothing is changed if it fails.' : '',

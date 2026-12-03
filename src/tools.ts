@@ -318,7 +318,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('check_updates', {
     title: 'Check for updates',
-    description: 'Read-only. Find addon and server-software updates from the update messages plugins/mods/Paper print at boot (the last boot\'s log is located automatically, since latest.log rotates daily). Each is marked auto-updatable (Modrinth/Hangar link, or exact Modrinth match by file hash; use update_addons) or manual, with PAID/premium ones flagged. notify: true also posts a summary to the configured Discord webhook.',
+    description: 'Read-only. Find addon and server-software updates from the update messages plugins/mods/Paper print at boot (the last boot\'s log is located automatically, since latest.log rotates daily). Each is marked auto-updatable (Modrinth/Hangar/SpigotMC resource link, or exact Modrinth match by file hash; use update_addons) or manual, with PAID/premium ones flagged. notify: true also posts a summary to the configured Discord webhook.',
   }, { server: serverArg, notify: z.boolean().optional() }, async ({ server: s, notify }) => {
     const t = target(s);
     const r = await updateReport(t);
@@ -498,12 +498,12 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('install_addon', {
     title: 'Install addon',
-    description: 'DESTRUCTIVE (adds/replaces a jar). Download a plugin or mod from Modrinth or Hangar ONLY (by project slug), checked against the detected platform and Minecraft version and verified against the marketplace file hash, then upload it to plugins/ or mods/. Older jars of the same addon are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
+    description: 'DESTRUCTIVE (adds/replaces a jar). Download a plugin or mod from Modrinth, Hangar or SpigotMC (by project slug, or SpigotMC resource name/id), checked against the detected platform and Minecraft version and verified against the marketplace file hash (SpigotMC publishes no hash and no reliable version data: those installs are free resources only, must be a real plugin jar, and are labelled UNVERIFIED; premium resources are refused), then upload it to plugins/ or mods/. Older jars of the same addon are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
     destructive: true,
   }, {
     project: z.string().describe('Modrinth or Hangar project slug, e.g. "luckperms"'),
     version: z.string().optional().describe('Exact version number; default: newest compatible'),
-    source: z.enum(['modrinth', 'hangar']).optional().describe('Default: Modrinth, then Hangar'),
+    source: z.enum(['modrinth', 'hangar', 'spigotmc']).optional().describe('Default: Modrinth, then Hangar, then SpigotMC (free resources only, UNVERIFIED: no file hash)'),
     server: serverArg,
     confirm: confirmArg,
   }, async ({ project, version, source, server: s, confirm }) => {

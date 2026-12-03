@@ -27,7 +27,7 @@ export interface UpdateEntry {
   versionsMentioned: string[];
   url?: string;
   update: 'auto' | 'manual' | 'ignored';
-  source?: 'modrinth' | 'hangar';
+  source?: 'modrinth' | 'hangar' | 'spigotmc';
   project?: string;
   paid?: boolean | 'maybe';
   how: string; // one line for humans
@@ -114,7 +114,7 @@ export function matchAddon(source: string, addons: AddonInfo[]): AddonInfo | und
 }
 
 /** Where does a link say the update comes from? */
-export function classifyUrl(url: string | undefined): { source?: 'modrinth' | 'hangar'; project?: string; paid?: boolean | 'maybe'; site?: string } {
+export function classifyUrl(url: string | undefined): { source?: 'modrinth' | 'hangar' | 'spigotmc'; project?: string; paid?: boolean | 'maybe'; site?: string } {
   if (!url) return {};
   let u: URL;
   try { u = new URL(url); } catch { return {}; }
@@ -123,7 +123,11 @@ export function classifyUrl(url: string | undefined): { source?: 'modrinth' | 'h
   if (host === 'modrinth.com' && ['plugin', 'mod', 'project', 'datapack'].includes(parts[0] ?? '') && parts[1]) return { source: 'modrinth', project: parts[1], site: 'Modrinth' };
   if (host === 'hangar.papermc.io' && parts.length >= 2) return { source: 'hangar', project: parts[1], site: 'Hangar' };
   if (/(^|\.)builtbybit\.com$|(^|\.)mc-market\.org$|(^|\.)polymart\.org$/.test(host)) return { paid: true, site: host };
-  if (/(^|\.)spigotmc\.org$/.test(host)) return { paid: 'maybe', site: 'SpigotMC' };
+  if (/(^|\.)spigotmc\.org$/.test(host)) {
+    // spigotmc.org/resources/<name>.<id>/ : free resources update automatically through Spiget; premium ones are refused at install.
+    const id = parts[0] === 'resources' ? /(?:^|\.)(\d+)$/.exec(parts[1] ?? '')?.[1] : undefined;
+    return id ? { source: 'spigotmc', project: id, site: 'SpigotMC' } : { paid: 'maybe', site: 'SpigotMC' };
+  }
   return { site: host };
 }
 
@@ -146,7 +150,7 @@ export function classifyNotices(
 
     if (o?.source === 'ignore') return { ...base, update: 'ignored' as const, how: 'Ignored by your overrides.' };
     if (o?.source === 'manual') return { ...base, url: o.url ?? n.url, update: 'manual' as const, paid: true, how: `Manual update (your override)${o.url ?? n.url ? `: ${o.url ?? n.url}` : ''}${o.note ? ` (${o.note})` : ''}` };
-    if ((o?.source === 'modrinth' || o?.source === 'hangar') && o.project) return { ...base, update: 'auto' as const, source: o.source, project: o.project, how: `Auto-update from ${o.source} (${o.project}, your override).` };
+    if ((o?.source === 'modrinth' || o?.source === 'hangar' || o?.source === 'spigotmc') && o.project) return { ...base, update: 'auto' as const, source: o.source, project: o.project, how: `Auto-update from ${o.source} (${o.project}, your override).` };
 
     if (n.source === 'server software') {
       return { ...base, update: 'manual' as const, how: 'Server software (Paper/Purpur/...) update: change the version/build in the panel startup settings or reinstall the server jar. Back up first.' };
@@ -156,7 +160,7 @@ export function classifyNotices(
     const byHash = addon?.sha512 ? modrinthLatest.get(addon.sha512) : undefined;
     if (byHash) return { ...base, update: 'auto' as const, source: 'modrinth' as const, project: byHash.projectId, how: `Auto-update from Modrinth (matched by file hash; latest ${byHash.version}).` };
     if (c.paid === true) return { ...base, update: 'manual' as const, paid: true, how: `PAID plugin on ${c.site}: download the update manually from your purchases${n.url ? `: ${n.url}` : ''}.` };
-    if (c.paid === 'maybe') return { ...base, update: 'manual' as const, paid: 'maybe', how: `SpigotMC (may be premium): download manually${n.url ? `: ${n.url}` : ''}. Downloads are only automated from Modrinth/Hangar.` };
+    if (c.paid === 'maybe') return { ...base, update: 'manual' as const, paid: 'maybe', how: `SpigotMC (may be premium): download manually${n.url ? `: ${n.url}` : ''}.` };
     return { ...base, update: 'manual' as const, how: `Manual update${n.url ? ` from ${c.site}: ${n.url}` : ' (no download link in the message, and not found on Modrinth by file hash)'}.` };
   });
 }
