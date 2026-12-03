@@ -135,7 +135,7 @@ export class Marketplace {
     const url = new URL(addon.url);
     if (!this.allowedHosts.has(url.host)) throw new GuardError(`Refused: download host ${url.host} is not a Modrinth/Hangar CDN.`);
     if (addon.size !== undefined && addon.size > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
-    const res = await fetch(url, { signal: AbortSignal.timeout(this.timeoutMs * 4), redirect: 'manual' });
+    const res = await this.fetchRetry(url, { redirect: 'manual' }, this.timeoutMs * 4);
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
       if (!loc || !this.allowedHosts.has(new URL(loc, url).host)) throw new GuardError('Refused: download redirected off the marketplace CDN.');
@@ -167,7 +167,7 @@ export class Marketplace {
   }
 
   private async json(url: string, postBody?: unknown): Promise<any> {
-    const res = await fetch(url, {
+    const res = await this.fetchRetry(url, {
       method: postBody ? 'POST' : 'GET',
       body: postBody ? JSON.stringify(postBody) : undefined,
       headers: {
@@ -175,10 +175,39 @@ export class Marketplace {
         'User-Agent': 'ptero-mcp (github.com/toxiicxmonster/ptero-mcp)',
         ...(postBody ? { 'Content-Type': 'application/json' } : {}),
       },
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    }, this.timeoutMs);
     if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`${new URL(url).host} returned HTTP ${res.status}`);
     return res.json();
   }
+
+  /**
+   * fetch with a timeout and up to `retries` retries on timeouts, network errors, 429 and 5xx.
+   * Every marketplace request is a lookup or download (the POSTs are hash lookups), so retrying is safe.
+   */
+  private async fetchRetry(url: string | URL, init: RequestInit, timeoutMs: number, retries = 3): Promise<Response> {
+    const host = new URL(url).host;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+        if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+          await res.body?.cancel();
+          await sleep(backoff(attempt, Number(res.headers.get('retry-after'))));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        if (attempt >= retries) {
+          const why = err instanceof Error && err.name === 'TimeoutError' ? `timed out after ${timeoutMs / 1000}s` : String(err instanceof Error ? err.message : err);
+          throw new Error(`${host} ${why} (${retries + 1} attempts)`);
+        }
+        await sleep(backoff(attempt));
+      }
+    }
+  }
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Exponential backoff with jitter; honours Retry-After (seconds) up to 30s. */
+const backoff = (attempt: number, retryAfterS = 0) =>
+  retryAfterS > 0 ? Math.min(retryAfterS * 1000, 30_000) : Math.round(1000 * 2 ** attempt * (0.75 + Math.random() * 0.5));
