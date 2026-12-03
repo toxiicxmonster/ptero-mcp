@@ -19,7 +19,7 @@ import { sendDiscord, updateSummary } from './notify.ts';
 import { BackupError, Panel } from './panel.ts';
 import { COMPATIBLE_LOADERS, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
 import type { Override } from './settings.ts';
-import { classifyNotices, classifyUrl, findBootLog, matchAddon, scanUpdateNotices, type UpdateEntry } from './updates.ts';
+import { classifyNotices, findBootLog, hashOnlyEntries, scanUpdateNotices, type UpdateEntry } from './updates.ts';
 import { formatBytes, formatDuration, lineDiff, mapLimit, maskIps } from './util.ts';
 
 export interface Deps {
@@ -109,9 +109,10 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   async function listAddons(t: Target): Promise<{ plugins?: AddonInfo[]; mods?: AddonInfo[] }> {
     const out: { plugins?: AddonInfo[]; mods?: AddonInfo[] } = {};
+    const rootDirs = new Set((await t.panel.listDir('/')).filter((e) => !e.is_file).map((e) => e.name));
     for (const dir of ['plugins', 'mods'] as const) {
-      const entries = await t.panel.listDirIfExists(`/${dir}`);
-      if (entries.length === 0 && !(await dirExists(t, dir))) continue;
+      if (!rootDirs.has(dir)) continue; // check the root first: listing a missing folder costs retried 500s on 2.0
+      const entries = await t.panel.listDir(`/${dir}`);
       const jars = entries.filter((e) => e.is_file && /\.jar$/i.test(e.name));
       out[dir] = await mapLimit(jars, 4, async (e) => {
         const key = `${t.id}:/${dir}/${e.name}:${e.size}:${e.modified_at}`;
@@ -123,10 +124,6 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       });
     }
     return out;
-  }
-
-  async function dirExists(t: Target, dir: string) {
-    return (await t.panel.listDir('/')).some((e) => !e.is_file && e.name === dir);
   }
 
   async function readLog(t: Target, file?: string): Promise<{ path: string; text: string }> {
@@ -195,18 +192,25 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     const notices = scanUpdateNotices(boot.text);
     const l = await listAddons(t);
     const addons = [...(l.plugins ?? []), ...(l.mods ?? [])];
-    // Exact Modrinth lookup by jar hash, only for notices without a marketplace link.
-    const needHash = notices.filter((n) => !classifyUrl(n.url).source).map((n) => matchAddon(n.source, addons)?.sha512).filter((h): h is string => !!h);
+    // Every jar is also looked up on Modrinth by exact file hash (two bulk requests), so plugins that print
+    // no update message are still found, and notices without a marketplace link can still auto-update.
+    const hashes = addons.map((a) => a.sha512).filter((h): h is string => !!h);
     const byHash = new Map<string, { projectId: string; version: string }>();
-    if (needHash.length) {
+    let modrinthNote: string | undefined;
+    if (hashes.length) {
       try {
         const pf = await platformOf(t);
-        const found = await market.modrinthByHash(needHash, COMPATIBLE_LOADERS[pf.platform], pf.mcVersion ?? '');
-        for (const [h, v] of found) if (v.latest && v.latest.id !== v.current.id) byHash.set(h, { projectId: v.latest.project_id, version: v.latest.version_number });
-      } catch { /* Modrinth unavailable: those stay manual */ }
+        if (pf.mcVersion) {
+          const found = await market.modrinthByHash(hashes, COMPATIBLE_LOADERS[pf.platform], pf.mcVersion);
+          for (const [h, v] of found) if (v.latest && v.latest.id !== v.current.id) byHash.set(h, { projectId: v.latest.project_id, version: v.latest.version_number });
+        }
+      } catch (err) {
+        modrinthNote = `Modrinth lookup failed (${errorText(err)}); only boot messages were used.`;
+      }
     }
-    const entries = classifyNotices(notices, addons, deps.overrides ?? {}, byHash);
-    return { bootLog: boot.path, bootFound: boot.bootFound, entries };
+    const fromLog = classifyNotices(notices, addons, deps.overrides ?? {}, byHash);
+    const entries = [...fromLog, ...hashOnlyEntries(addons, byHash, fromLog, deps.overrides ?? {})];
+    return { bootLog: boot.path, bootFound: boot.bootFound, entries, modrinthNote };
   }
 
   // ---- read-only tools ---------------------------------------------------------
@@ -321,7 +325,11 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       auto_updatable: auto.map((e) => ({ name: e.name, installed: e.installed, source: e.source, project: e.project, message: e.message })),
       ignored: r.entries.filter((e) => e.update === 'ignored').map((e) => e.name),
       notification: notified,
-      note: 'Only addons that print an update message at boot are listed. Plugins without an update checker will not appear.',
+      note: [
+        'Sources: update messages printed at the last boot, plus an exact Modrinth match of every jar by file hash.',
+        'Plugins that are not on Modrinth and print no update message cannot be checked.',
+        r.modrinthNote,
+      ].filter(Boolean).join(' '),
     });
   });
 
@@ -595,8 +603,9 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
           let jar: ReturnType<typeof addonJarPath> | undefined;
           let p: string;
           try { jar = addonJarPath(path); p = jar.path; } catch { p = writablePath(path); }
-          const bytes = await st.panel.readBytes(p).catch((err) => { throw err?.status === 404 ? new GuardError(`Refused: ${p} does not exist on staging.`) : err; });
-          const current = await lv.panel.readBytes(p).catch((err) => { if (err?.status === 404) return undefined; throw err; });
+          const bytes = await st.panel.readBytesIfExists(p);
+          if (!bytes) throw new GuardError(`Refused: ${p} does not exist on staging.`);
+          const current = await lv.panel.readBytesIfExists(p);
           let replaces: AddonInfo[] = [];
           let info: AddonInfo | undefined;
           if (jar) {

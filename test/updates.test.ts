@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 import { readAddon, type AddonInfo } from '../src/addons.ts';
 import { PteroClient } from '../src/api.ts';
 import { Panel } from '../src/panel.ts';
-import { classifyNotices, classifyUrl, findBootLog, matchAddon, scanUpdateNotices } from '../src/updates.ts';
+import { classifyNotices, classifyUrl, findBootLog, hashOnlyEntries, matchAddon, scanUpdateNotices } from '../src/updates.ts';
 import { validateWebhook } from '../src/notify.ts';
 import { makeZip } from './fixtures/make-fixtures.ts';
 import { fixture, setup } from './harness.ts';
@@ -35,6 +35,29 @@ test('scanUpdateNotices finds update lines and skips "up to date" ones', () => {
   assert.equal(n[0]!.url, 'https://papermc.io/downloads/paper');
   assert.equal(n[1]!.url, 'https://modrinth.com/plugin/essentialsx'); // from the banner's next line
   assert.deepEqual(n[1]!.versions, ['2.21.0', '2.20.1']);
+});
+
+test('class-name logger prefixes are matched by package, and unprefixed banner lines are not merged', () => {
+  const log = [
+    '[12:00:05 INFO]: [com.fastasyncworldedit.core.util.UpdateNotification] A new release for FastAsyncWorldEdit is available: 2.16.2. You are currently on 2.16.0.',
+    '[12:00:05 INFO]: [com.fastasyncworldedit.core.util.UpdateNotification] Download from https://modrinth.com/plugin/fastasyncworldedit',
+    '[12:00:05 INFO]:        |__)   LuckPerms v5.5.17',
+  ].join('\n');
+  const n = scanUpdateNotices(log);
+  assert.equal(n.length, 1);
+  assert.equal(n[0]!.url, 'https://modrinth.com/plugin/fastasyncworldedit');
+  assert.ok(!n[0]!.message.includes('LuckPerms'));
+  const fawe = addon('FastAsyncWorldEdit', '2.16.0', { packages: ['com.fastasyncworldedit.bukkit'] });
+  const [e] = classifyNotices(n, [fawe, addon('LuckPerms', '5.5.17')]);
+  assert.deepEqual([e!.name, e!.installed, e!.update, e!.project], ['FastAsyncWorldEdit', '2.16.0', 'auto', 'fastasyncworldedit']);
+});
+
+test('hashOnlyEntries finds quiet plugins with a newer Modrinth version', () => {
+  const a = addon('Quiet', '1.0', { sha512: 'h1' });
+  const b = addon('Ignored', '1.0', { sha512: 'h2' });
+  const latest = new Map([['h1', { projectId: 'P1', version: '1.1' }], ['h2', { projectId: 'P2', version: '2.0' }]]);
+  const out = hashOnlyEntries([a, b], latest, [], { ignored: { source: 'ignore' } });
+  assert.deepEqual(out.map((e) => [e.name, e.update, e.project]), [['Quiet', 'auto', 'P1']]);
 });
 
 test('classifyUrl', () => {
@@ -80,7 +103,8 @@ test('findBootLog: follows daily rotation back to the boot day', async () => {
     assert.equal(r.path, 'logs/2026-11-30-2.log.gz');
     assert.ok(r.bootFound);
     assert.match(r.text, /version 1\.21\.4/);
-    assert.ok(!mock.requests.some((q) => q.includes('files/list')), 'never lists logs/');
+    assert.equal(mock.requests.filter((q) => q.includes('files/list') && q.includes('logs')).length, 1, 'lists logs/ exactly once');
+    assert.ok(!mock.requests.some((q) => q.includes('2026-11-29')), 'only reads files dated around the boot');
   } finally {
     await mock.close();
   }

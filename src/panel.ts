@@ -1,7 +1,7 @@
 // Per-server operations on the Pterodactyl Client API. Endpoints are documented in docs/pterodactyl-api.md.
 // This layer does no guarding of its own: callers (tools.ts) must check paths and commands first.
 
-import type { PteroClient } from './api.ts';
+import { PteroError, type PteroClient } from './api.ts';
 
 export interface FileEntry {
   name: string;
@@ -97,15 +97,57 @@ export class Panel {
   async listDirIfExists(dir: string): Promise<FileEntry[]> {
     try {
       return await this.listDir(dir);
-    } catch (err: any) {
-      if (err?.status === 404 || err?.status === 400) return [];
+    } catch (err) {
+      if (await this.missing(dir, err)) return [];
       throw err;
     }
   }
 
+  /**
+   * Does a file or folder exist? Decided by listing the parent folder, because Pterodactyl 2.0 answers
+   * reads of missing files with HTTP 500 (DaemonConnectionException) instead of 404.
+   */
+  async exists(path: string): Promise<boolean> {
+    const parts = path.split('/').filter(Boolean);
+    const name = parts.pop();
+    if (!name) return true;
+    const parent = '/' + parts.join('/');
+    try {
+      return (await this.listDir(parent)).some((e) => e.name === name);
+    } catch (err) {
+      if (await this.missing(parent, err)) return false;
+      throw err;
+    }
+  }
+
+  /** After a failed request on `path`: true if the path simply does not exist (404, or a 2.0-style 400/500 for a missing path). */
+  private async missing(path: string, err: unknown): Promise<boolean> {
+    const status = (err as { status?: number })?.status;
+    if (status === 404) return true;
+    if ((status === 400 || status === 500) && path !== '/') return !(await this.exists(path));
+    return false;
+  }
+
+  /**
+   * Read a file's bytes. The contents endpoint is capped at the panel's file-editor size
+   * (400 FileSizeTooLargeException), so larger files (big plugin jars) go through the signed Wings download.
+   */
   async readBytes(path: string): Promise<Uint8Array> {
-    const r = await this.api.get<Uint8Array>(`${this.base}/files/contents`, { file: path }, 'bytes');
-    return r.data;
+    try {
+      const r = await this.api.get<Uint8Array>(`${this.base}/files/contents`, { file: path }, 'bytes');
+      return r.data;
+    } catch (err) {
+      if (!(err instanceof PteroError && err.status === 400 && /FileSizeTooLarge/i.test(err.message))) throw err;
+      return this.download(path);
+    }
+  }
+
+  /** Download through the signed Wings URL (no size cap; the API key is not sent to Wings). */
+  async download(path: string): Promise<Uint8Array> {
+    const r = await this.api.get(`${this.base}/files/download`, { file: path });
+    const url: string | undefined = r.data?.attributes?.url;
+    if (!url) throw new Error('Panel did not return a download URL.');
+    return (await this.api.signed<Uint8Array>('GET', url, { as: 'bytes' })).data;
   }
 
   async readText(path: string): Promise<string> {
@@ -113,13 +155,18 @@ export class Panel {
   }
 
   /** Read a file, or undefined if it does not exist. */
-  async readTextIfExists(path: string): Promise<string | undefined> {
+  async readBytesIfExists(path: string): Promise<Uint8Array | undefined> {
     try {
-      return await this.readText(path);
-    } catch (err: any) {
-      if (err?.status === 404) return undefined;
+      return await this.readBytes(path);
+    } catch (err) {
+      if (await this.missing(path, err)) return undefined;
       throw err;
     }
+  }
+
+  async readTextIfExists(path: string): Promise<string | undefined> {
+    const b = await this.readBytesIfExists(path);
+    return b === undefined ? undefined : new TextDecoder().decode(b);
   }
 
   // ---- write ----

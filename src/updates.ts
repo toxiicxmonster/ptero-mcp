@@ -54,7 +54,8 @@ function body(line: string): string {
 
 /** "[PluginName] message" (Bukkit/Paper) or "(modid) message"/"[modid/]" (mod loaders). */
 function prefixSource(b: string): { source?: string; rest: string } {
-  const m = /^\[([^\]]{2,40})\]\s*(.*)$/.exec(b) ?? /^\(([a-z0-9_-]{2,40})\)\s*(.*)$/.exec(b);
+  // Names up to 40 chars, or a logger class name like "com.fastasyncworldedit.core.util.UpdateNotification".
+  const m = /^\[([^\]\s]{2,120}|[^\]]{2,40})\]\s*(.*)$/.exec(b) ?? /^\(([a-z0-9_-]{2,40})\)\s*(.*)$/.exec(b);
   return m ? { source: m[1]!.replace(/\s+v?\d[\w.+-]*$/, '').trim(), rest: m[2]! } : { rest: b };
 }
 
@@ -68,11 +69,13 @@ export function scanUpdateNotices(text: string): UpdateNotice[] {
     if (NOT_A_NOTICE.test(b) && !/\bnot\b/i.test(b)) continue;
     let { source, rest } = prefixSource(b);
     if (!source) source = /paper|purpur|folia|spigot|this build|server version|versions? behind/i.test(b) ? 'server software' : 'unknown';
-    // Banners spread the link/version over the next few lines from the same source.
+    // Banners spread the link/version over the next few lines from the same source (only for named sources,
+    // so unrelated unprefixed lines such as another plugin's ASCII-art banner are never merged in).
     const block = [rest];
     for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
       const nb = prefixSource(body(lines[j]!));
-      if ((nb.source ?? source) !== source || NOTICE.some((r) => r.test(nb.rest))) break;
+      const continues = source === 'server software' ? !nb.source && /\*\*\*|https?:/.test(nb.rest) : nb.source === source;
+      if (!continues || NOTICE.some((r) => r.test(nb.rest))) break;
       if (URL_RE.test(nb.rest) || VERSION_RE.test(nb.rest)) block.push(nb.rest);
       VERSION_RE.lastIndex = 0;
     }
@@ -95,6 +98,13 @@ const nameKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /** Match a log prefix to an installed addon by name or id (prefixes like "EssentialsX" vs name "Essentials" too). */
 export function matchAddon(source: string, addons: AddonInfo[]): AddonInfo | undefined {
+  // Logger class names ("com.fastasyncworldedit.core.util.X") match by package: first two segments.
+  if (/^[a-z][\w]*(\.[\w]+){2,}$/.test(source)) {
+    const pkg = source.split('.').slice(0, 2).join('.');
+    const byPkg = addons.find((a) => a.packages?.some((p) => p === pkg || p.startsWith(pkg + '.')));
+    if (byPkg) return byPkg;
+    return matchAddon(source.split('.')[1]!, addons);
+  }
   const k = nameKey(source);
   if (!k) return undefined;
   return (
@@ -130,7 +140,8 @@ export function classifyNotices(
   const ov = new Map(Object.entries(overrides).map(([k, v]) => [nameKey(k.replace(/\.jar$/i, '')), v]));
   return notices.map((n) => {
     const addon = n.source === 'server software' ? undefined : matchAddon(n.source, addons);
-    const base = { name: addon?.name ?? n.source, file: addon?.file, installed: addon?.version, message: n.message, versionsMentioned: n.versions, url: n.url };
+    const fallbackName = /\./.test(n.source) ? n.source.split('.')[1] ?? n.source : n.source;
+    const base = { name: addon?.name ?? fallbackName,file: addon?.file, installed: addon?.version, message: n.message, versionsMentioned: n.versions, url: n.url };
     const o = ov.get(nameKey(n.source)) ?? (addon ? ov.get(nameKey(addon.name)) ?? ov.get(nameKey(addon.file.split('/').pop()!.replace(/\.jar$/i, ''))) : undefined);
 
     if (o?.source === 'ignore') return { ...base, update: 'ignored' as const, how: 'Ignored by your overrides.' };
@@ -150,22 +161,45 @@ export function classifyNotices(
   });
 }
 
+/**
+ * Addons that printed nothing at boot but have a newer compatible version on Modrinth (exact match by jar hash).
+ * Overrides still apply ("ignore" drops them, "manual" keeps them manual).
+ */
+export function hashOnlyEntries(
+  addons: AddonInfo[],
+  modrinthLatest: Map<string, { projectId: string; version: string }>,
+  already: UpdateEntry[],
+  overrides: Record<string, Override> = {},
+): UpdateEntry[] {
+  const seen = new Set(already.map((e) => e.file).filter(Boolean));
+  const ov = new Map(Object.entries(overrides).map(([k, v]) => [nameKey(k.replace(/\.jar$/i, '')), v]));
+  const out: UpdateEntry[] = [];
+  for (const a of addons) {
+    const hit = a.sha512 ? modrinthLatest.get(a.sha512) : undefined;
+    if (!hit || seen.has(a.file)) continue;
+    const o = ov.get(nameKey(a.name)) ?? ov.get(nameKey(a.file.split('/').pop()!.replace(/\.jar$/i, '')));
+    if (o?.source === 'ignore') continue;
+    const base = { name: a.name, file: a.file, installed: a.version, message: `Newer version on Modrinth: ${hit.version} (found by file hash; the plugin printed no update message)`, versionsMentioned: [hit.version] };
+    out.push(o?.source === 'manual'
+      ? { ...base, update: 'manual', url: o.url, paid: true, how: `Manual update (your override)${o.url ? `: ${o.url}` : ''}` }
+      : { ...base, update: 'auto', source: 'modrinth', project: hit.projectId, how: `Auto-update from Modrinth (matched by file hash; latest ${hit.version}).` });
+  }
+  return out;
+}
+
 // ---- finding the boot log ---------------------------------------------------------
 
 /**
  * Find the log covering the last boot. latest.log rotates daily, so on a long-running server the boot lines
- * live in logs/<date>-<n>.log.gz. We probe file names around the boot date instead of listing logs/ (slow).
+ * live in logs/<date>-<n>.log.gz. We list logs/ once (it can take seconds on big servers) and read only the
+ * files dated around the boot. Names are never guessed: Pterodactyl 2.0 answers missing files with HTTP 500.
  */
 export async function findBootLog(panel: Panel, uptimeMs: number, now = Date.now()): Promise<{ path: string; text: string; bootFound: boolean }> {
   const read = async (path: string) => {
-    try {
-      let b = await panel.readBytes(path);
-      if (path.endsWith('.gz')) b = gunzipSync(b, { maxOutputLength: 64 * 1024 * 1024 });
-      return new TextDecoder().decode(b);
-    } catch (err: any) {
-      if (err?.status === 404) return undefined;
-      throw err;
-    }
+    let b = await panel.readBytesIfExists(path);
+    if (b === undefined) return undefined;
+    if (path.endsWith('.gz')) b = gunzipSync(b, { maxOutputLength: 64 * 1024 * 1024 });
+    return new TextDecoder().decode(b);
   };
   const fromLastBoot = (text: string) => {
     const lines = text.split(/\r?\n/);
@@ -178,22 +212,18 @@ export async function findBootLog(panel: Panel, uptimeMs: number, now = Date.now
   const inLatest = fromLastBoot(latest);
   if (inLatest !== undefined || !uptimeMs) return { path: 'logs/latest.log', text: inLatest ?? latest, bootFound: inLatest !== undefined };
 
-  // Boot day ± 1 (the server's time zone is unknown), newest first; highest -N first within a day.
+  // Files dated boot day ± 1 (the server's time zone is unknown), newest first: by date, then by -N.
   const boot = new Date(now - uptimeMs);
-  const days = [1, 0, -1].map((d) => new Date(boot.getTime() + d * 86_400_000).toISOString().slice(0, 10));
-  let reads = 0;
-  for (const day of days) {
-    const files: { p: string; t: string }[] = [];
-    for (let n = 1; n <= 30 && reads < 20; n++, reads++) {
-      const p = `/logs/${day}-${n}.log.gz`;
-      const t = await read(p);
-      if (t === undefined) break;
-      files.push({ p, t });
-    }
-    for (const { p, t } of files.reverse()) {
-      const section = fromLastBoot(t);
-      if (section !== undefined) return { path: p.slice(1), text: `${section}\n${latest}`, bootFound: true };
-    }
+  const days = new Set([-1, 0, 1].map((d) => new Date(boot.getTime() + d * 86_400_000).toISOString().slice(0, 10)));
+  const candidates = (await panel.listDirIfExists('/logs'))
+    .map((e) => ({ name: e.name, m: /^(\d{4}-\d{2}-\d{2})-(\d+)\.log\.gz$/.exec(e.name) }))
+    .filter((x) => x.m && days.has(x.m[1]!))
+    .sort((a, b) => b.m![1]!.localeCompare(a.m![1]!) || Number(b.m![2]) - Number(a.m![2]))
+    .slice(0, 12);
+  for (const { name } of candidates) {
+    const t = await read(`/logs/${name}`);
+    const section = t ? fromLastBoot(t) : undefined;
+    if (section !== undefined) return { path: `logs/${name}`, text: `${section}\n${latest}`, bootFound: true };
   }
   return { path: 'logs/latest.log', text: latest, bootFound: false };
 }

@@ -89,8 +89,10 @@ export function decidePlatform(s: Signals): Omit<PlatformInfo, 'detectedAt'> {
   if (has('spigot.yml') && !votes.has('paper') && !votes.has('purpur')) vote('spigot', 1, 'spigot.yml at root');
   if (has('.fabric/') || has('fabric-server-launch.jar') || has('fabric-server-launcher.properties')) vote('fabric', 3, 'Fabric launcher files');
   if (has('.quilt/') || has('quilt-server-launch.jar')) vote('quilt', 4, 'Quilt launcher files');
-  if (s.librariesNet?.includes('neoforged/')) vote('neoforge', 4, 'libraries/net/neoforged');
-  else if (s.librariesNet?.includes('minecraftforge/')) vote('forge', 3, 'libraries/net/minecraftforge');
+  // Library folders only mean a mod loader on servers without plugins/: Paper 26.x ships net/neoforged libraries too.
+  const pluginServer = has('plugins/') && !has('mods/');
+  if (!pluginServer && s.librariesNet?.includes('neoforged/')) vote('neoforge', 4, 'libraries/net/neoforged');
+  else if (!pluginServer && s.librariesNet?.includes('minecraftforge/')) vote('forge', 3, 'libraries/net/minecraftforge');
   if (has('plugins/') && !has('mods/')) evidence.push('plugins/ present (plugin server)');
   if (has('mods/')) evidence.push('mods/ present (modded server)');
 

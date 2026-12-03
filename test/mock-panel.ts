@@ -6,6 +6,8 @@ import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 export const KEY = 'ptlc_TESTKEY0123456789abcdef';
+/** The real panel refuses /files/contents above its file-editor limit; the mock uses a small cap to exercise that. */
+export const EDITOR_CAP = 64 * 1024;
 
 export interface MockServer {
   name: string;
@@ -115,7 +117,14 @@ export async function startMockPanel(opts: MockOptions) {
       return res.end(bytes);
     }
 
-    // ---- Wings signed upload (token in query, no API key) ----
+    // ---- Wings signed download/upload (token in query, no API key) ----
+    if (p === '/download/file' && req.method === 'GET') {
+      if (req.headers.authorization) return send(res, 400, { error: 'API key must not be sent to Wings' });
+      const bytes = opts.servers[url.searchParams.get('server') ?? '']?.files.get(url.searchParams.get('file') ?? '');
+      if (url.searchParams.get('token') !== 'signed' || !bytes) return send(res, 404, {});
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      return res.end(bytes);
+    }
     if (p === '/upload/file' && req.method === 'POST') {
       const s = opts.servers[url.searchParams.get('server') ?? ''];
       if (!s || url.searchParams.get('token') !== 'signed') return send(res, 401, {});
@@ -159,14 +168,19 @@ export async function startMockPanel(opts: MockOptions) {
           if (!children.has(first)) children.set(first, { is_file: false, size: 4096 });
         }
       }
-      if (children.size === 0 && dir !== '/' && !s.dirs.has(dir)) return send(res, 404, { errors: [{ code: 'NotFound', detail: 'directory not found' }] });
+      if (children.size === 0 && dir !== '/' && !s.dirs.has(dir)) return missing(res);
       return send(res, 200, { object: 'list', data: [...children].map(([name, e]) => ({ object: 'file_object', attributes: { name, ...e, modified_at: '2026-12-01T00:00:00+00:00' } })) });
     }
     if (sub === '/files/contents') {
       const b = s.files.get(norm(q('file')));
-      if (!b) return send(res, 404, { errors: [{ code: 'NotFound', detail: 'file not found' }] });
+      if (!b) return missing(res);
+      if (b.length > EDITOR_CAP) return send(res, 400, { errors: [{ code: 'FileSizeTooLargeException', status: '400', detail: 'The file you are attempting to open is too large to view in the file editor.' }] });
       res.writeHead(200, { 'content-type': 'text/plain' });
       return res.end(b);
+    }
+    if (sub === '/files/download') {
+      if (!s.files.has(norm(q('file')))) return missing(res);
+      return send(res, 200, { object: 'signed_url', attributes: { url: `${base}/download/file?token=signed&server=${m[1]}&file=${encodeURIComponent(norm(q('file')))}` } });
     }
     if (sub === '/files/write' && req.method === 'POST') {
       s.files.set(norm(q('file')), await body(req));
@@ -235,6 +249,11 @@ export async function startMockPanel(opts: MockOptions) {
     webhooks,
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
+}
+
+/** Pterodactyl 2.0 (verified on a 2.0-develop panel) answers missing files and folders with this 500, not a 404. */
+function missing(res: ServerResponse) {
+  send(res, 500, { errors: [{ code: 'DaemonConnectionException', status: '500', detail: 'There was an error while communicating with the machine running this server.' }] });
 }
 
 function send(res: ServerResponse, status: number, data: unknown) {

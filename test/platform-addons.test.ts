@@ -6,7 +6,8 @@ import { readAddon } from '../src/addons.ts';
 import { decidePlatform } from '../src/platform.ts';
 import { analyzeCrashReport, analyzeLog } from '../src/diagnose.ts';
 import { fixture, setup } from './harness.ts';
-import { mockServer } from './mock-panel.ts';
+import { EDITOR_CAP, mockServer } from './mock-panel.ts';
+import { makeZip } from './fixtures/make-fixtures.ts';
 
 test('fixture jars parse', () => {
   const p = readAddon('plugins/example-plugin.jar', fixture('example-plugin.jar'));
@@ -59,6 +60,20 @@ test('detect_platform and list_addons on a Fabric mod server', async () => {
   }
 });
 
+test('list_addons reads jars above the panel editor cap through the signed download', async () => {
+  const big = makeZip({ 'plugin.yml': 'name: BigPlugin\nversion: 9.9\nmain: com.big.Main\n', 'padding.bin': 'x'.repeat(EDITOR_CAP + 10) });
+  const s = paperServer();
+  s.files.set('/plugins/BigPlugin.jar', big);
+  const h = await setup({ servers: { live0001: paperServer(), stag0001: s } });
+  try {
+    const addons = JSON.parse((await h.call('list_addons')).text);
+    assert.ok(addons.plugins.some((a: any) => a.name === 'BigPlugin' && a.version === '9.9'), JSON.stringify(addons));
+    assert.ok(h.mock.requests.some((q) => q.startsWith('GET /download/file')));
+  } finally {
+    await h.close();
+  }
+});
+
 test('platform decision covers the other loaders', () => {
   const d = (s: Parameters<typeof decidePlatform>[0]) => decidePlatform(s).platform;
   assert.equal(d({ root: ['purpur.yml', 'plugins/', 'spigot.yml'], eggName: 'Paper' }), 'purpur');
@@ -67,6 +82,11 @@ test('platform decision covers the other loaders', () => {
   assert.equal(d({ root: ['mods/', '.quilt/', 'quilt-server-launch.jar'] }), 'quilt');
   assert.equal(d({ root: ['plugins/', 'spigot.yml', 'bukkit.yml'] }), 'spigot');
   assert.equal(d({ root: ['server.jar', 'eula.txt'] }), 'vanilla');
+  // Paper 26.x ships libraries/net/neoforged: must not look like NeoForge
+  const paper26 = decidePlatform({ root: ['plugins/', 'libraries/', 'versions/'], librariesNet: ['neoforged/', 'kyori/'], eggName: 'Paper', configDir: ['paper-global.yml'], versionsDir: ['26.2/'] });
+  assert.equal(paper26.platform, 'paper');
+  assert.equal(paper26.mcVersion, '26.2');
+  assert.ok(!paper26.evidence.some((e) => e.includes('neoforge')));
   assert.equal(decidePlatform({ root: [], ping: { version: 'Paper 1.21.10' } }).mcVersion, '1.21.10');
   assert.equal(decidePlatform({ root: [], versionsDir: ['1.21.4/', '1.21.10/', '1.9/'] }).mcVersion, '1.21.10');
 });
