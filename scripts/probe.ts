@@ -6,10 +6,17 @@
 // Results are also written to probe-output.json (gitignored).
 
 import { writeFileSync } from 'node:fs';
-import { loadConfig } from '../src/config.ts';
+import { ConfigError, loadConfig } from '../src/config.ts';
 import { PteroClient, type ApiResponse } from '../src/api.ts';
 
-const cfg = loadConfig();
+let cfg: ReturnType<typeof loadConfig>;
+try {
+  cfg = loadConfig();
+} catch (err) {
+  if (!(err instanceof ConfigError)) throw err;
+  console.error(`Config error: ${err.message}`);
+  process.exit(1);
+}
 const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 2 });
 const id = cfg.servers.staging; // the ONLY server this script touches
 const S = `/servers/${id}`;

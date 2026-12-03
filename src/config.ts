@@ -19,6 +19,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError(`Missing required environment variable(s): ${missing.join(', ')}. See .env.example.`);
   }
   const get = (k: (typeof REQUIRED)[number]) => env[k]!.trim();
+  const placeholders = REQUIRED.filter((k) => /x{6,}|^y{8}$|example.com/i.test(get(k)));
+  if (placeholders.length > 0) {
+    throw new ConfigError(`Still set to the .env.example placeholder: ${placeholders.join(', ')}. Fill in your real values.`);
+  }
 
   let url: URL;
   try {
