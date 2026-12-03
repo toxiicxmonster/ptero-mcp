@@ -9,10 +9,11 @@
 import { writeFileSync } from 'node:fs';
 import { ConfigError, loadConfig } from '../src/config.ts';
 import { PteroClient, type ApiResponse } from '../src/api.ts';
+import { mergedEnv, readSettings } from '../src/settings.ts';
 
 let cfg: ReturnType<typeof loadConfig>;
 try {
-  cfg = loadConfig();
+  cfg = loadConfig(mergedEnv(readSettings()));
 } catch (err) {
   if (!(err instanceof ConfigError)) throw err;
   console.error(`Config error: ${err.message}`);

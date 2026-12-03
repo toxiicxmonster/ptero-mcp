@@ -14,6 +14,15 @@ Do not add frameworks or other dependencies.
 - `src/tools.ts`: tool definitions. Every mutation goes through `mutate()`.
 - `src/platform.ts`, `src/addons.ts`, `src/zip.ts`, `src/diagnose.ts`, `src/marketplace.ts`: detection, jar
   metadata, log analysis, and Modrinth/Hangar.
+- `src/install.ts`: install planning (read-only) and applying it (write), shared by `install_addon`,
+  `update_addons` and the dashboard.
+- `src/updates.ts`: update checks **from boot messages** (Paper/plugins/mods log "new version available" at
+  startup). It finds the last boot's log by probing `logs/<date>-<n>.log.gz` around the boot date (never by
+  listing `logs/`), and classifies each notice: a Modrinth/Hangar link means auto; BuiltByBit/Polymart means
+  manual and PAID; SpigotMC means manual and maybe premium; no link falls back to an exact Modrinth match by jar hash.
+- `src/settings.ts`: settings file (`%APPDATA%\ptero-mcp\config.json` or `~/.config/ptero-mcp/config.json`,
+  or `$PTERO_MCP_CONFIG`). Environment variables override it. It holds the update overrides and the Discord webhook.
+- `src/notify.ts`: Discord webhook summaries.
 - `scripts/probe.ts`: read-only API discovery. Re-run after panel upgrades.
 - `test/`: `node:test` suites against `test/mock-panel.ts` (mock panel, Wings upload, Modrinth, Hangar, CDN).
 
@@ -50,6 +59,10 @@ matching update to the tests and this file.
 10. **Secrets never reach the model:** the API key and tokens are redacted from all output, and secret-looking
     config values are replaced by `<redacted by ptero-mcp>`. `write_file` refuses content that contains that marker.
 11. **Write tools are registered only when `READ_ONLY=false`.** Destructive tool descriptions start with "DESTRUCTIVE".
+12. **`update_addons` follows rule 5** and installs only through `planInstall`, so rule 6 applies. Manual and paid
+    addons are reported, never touched. SpigotMC, BuiltByBit and Polymart are never downloaded from.
+13. **The Discord webhook is a secret,** redacted like the API key. Only `https://discord.com/api/webhooks/...`
+    URLs (and the discordapp, ptb and canary variants) are accepted.
 
 ## Working rules
 - Never run anything against a live server during development. Use the mock panel; probe staging.

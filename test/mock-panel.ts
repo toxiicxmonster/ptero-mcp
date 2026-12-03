@@ -40,11 +40,14 @@ export interface MockOptions {
   servers: Record<string, MockServer>;
   modrinth?: Record<string, { title: string; versions: MarketVersion[] }>;
   hangar?: Record<string, { name: string; versions: MarketVersion[] }>;
+  /** sha512 of an installed jar -> Modrinth version info (for /version_files and /version_files/update). */
+  modrinthByHash?: Record<string, { current: { id: string; project_id: string; version_number: string }; latest?: { id: string; project_id: string; version_number: string } }>;
 }
 
 export async function startMockPanel(opts: MockOptions) {
   const requests: string[] = [];
-  const cdn = new Map<string, Uint8Array>();
+  const webhooks: string[] = [];
+  const cdn =new Map<string, Uint8Array>();
   let base = '';
 
   const server = createServer(async (req, res) => {
@@ -60,8 +63,23 @@ export async function startMockPanel(opts: MockOptions) {
   async function route(req: IncomingMessage, res: ServerResponse, url: URL) {
     const p = url.pathname;
 
-    // ---- marketplaces (no auth) ----
-    let m = /^\/modrinth\/v2\/project\/([^/]+)(\/version)?$/.exec(p);
+    // ---- marketplaces and Discord (no auth) ----
+    if (p === '/modrinth/v2/version_files' || p === '/modrinth/v2/version_files/update') {
+      const b = JSON.parse(new TextDecoder().decode(await body(req)));
+      const out: Record<string, unknown> = {};
+      for (const h of b.hashes as string[]) {
+        const e = opts.modrinthByHash?.[h];
+        const v = p.endsWith('/update') ? e?.latest : e?.current;
+        if (v) out[h] = v;
+      }
+      return send(res, 200, out);
+    }
+    if (p.startsWith('/api/webhooks/') && req.method === 'POST') {
+      webhooks.push(JSON.parse(new TextDecoder().decode(await body(req))).content);
+      res.writeHead(204);
+      return res.end();
+    }
+    let m =/^\/modrinth\/v2\/project\/([^/]+)(\/version)?$/.exec(p);
     if (m) {
       const proj = opts.modrinth?.[m[1]!];
       if (!proj) return send(res, 404, { error: 'not_found' });
@@ -214,6 +232,7 @@ export async function startMockPanel(opts: MockOptions) {
     url: base,
     host: new URL(base).host,
     requests,
+    webhooks,
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }

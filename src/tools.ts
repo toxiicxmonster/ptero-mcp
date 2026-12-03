@@ -13,9 +13,13 @@ import {
   addonJarPath, checkCommand, GuardError, readablePath, redactConfigSecrets, REDACTION_MARKER, writablePath,
   type AuditLog, type SessionLimits,
 } from './guards.ts';
+import { applyInstall, describePlan, disableJar, planInstall, type InstallPlan } from './install.ts';
 import type { Marketplace } from './marketplace.ts';
+import { sendDiscord, updateSummary } from './notify.ts';
 import { BackupError, Panel } from './panel.ts';
-import { addonDirFor, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
+import { COMPATIBLE_LOADERS, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
+import type { Override } from './settings.ts';
+import { classifyNotices, classifyUrl, findBootLog, matchAddon, scanUpdateNotices, type UpdateEntry } from './updates.ts';
 import { formatBytes, formatDuration, lineDiff, mapLimit, maskIps } from './util.ts';
 
 export interface Deps {
@@ -27,6 +31,9 @@ export interface Deps {
   ping?: typeof realPing;
   backup?: { timeoutMs?: number; pollMs?: number };
   consoleCollectMs?: number;
+  overrides?: Record<string, Override>; // per-addon update overrides from the settings file
+  discordWebhook?: string;
+  discordAllowHosts?: string[]; // tests only
 }
 
 interface Target { name: ServerName; id: string; panel: Panel }
@@ -181,13 +188,25 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     return `Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).`;
   }
 
-  async function disableJar(t: Target, dir: 'plugins' | 'mods', name: string): Promise<string> {
-    const disabled = await t.panel.listDirIfExists(`/${dir}/disabled`);
-    if (disabled.length === 0) await t.panel.createFolder(`/${dir}`, 'disabled').catch(() => undefined);
-    let dest = name;
-    if (disabled.some((e) => e.name === dest)) dest = name.replace(/\.jar$/i, `.${Date.now()}.jar`);
-    await t.panel.rename(`/${dir}`, name, `disabled/${dest}`);
-    return `${dir}/disabled/${dest}`;
+  /** Update notices from the last boot's log, classified (auto via Modrinth/Hangar, or manual/paid). */
+  async function updateReport(t: Target) {
+    const res = await t.panel.resources();
+    const boot = await findBootLog(t.panel, res.uptime ?? 0);
+    const notices = scanUpdateNotices(boot.text);
+    const l = await listAddons(t);
+    const addons = [...(l.plugins ?? []), ...(l.mods ?? [])];
+    // Exact Modrinth lookup by jar hash, only for notices without a marketplace link.
+    const needHash = notices.filter((n) => !classifyUrl(n.url).source).map((n) => matchAddon(n.source, addons)?.sha512).filter((h): h is string => !!h);
+    const byHash = new Map<string, { projectId: string; version: string }>();
+    if (needHash.length) {
+      try {
+        const pf = await platformOf(t);
+        const found = await market.modrinthByHash(needHash, COMPATIBLE_LOADERS[pf.platform], pf.mcVersion ?? '');
+        for (const [h, v] of found) if (v.latest && v.latest.id !== v.current.id) byHash.set(h, { projectId: v.latest.project_id, version: v.latest.version_number });
+      } catch { /* Modrinth unavailable: those stay manual */ }
+    }
+    const entries = classifyNotices(notices, addons, deps.overrides ?? {}, byHash);
+    return { bootLog: boot.path, bootFound: boot.bootFound, entries };
   }
 
   // ---- read-only tools ---------------------------------------------------------
@@ -274,6 +293,36 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     if (bytes.length > MAX_READ_BYTES) throw new GuardError(`Refused: ${p} is ${formatBytes(bytes.length)}; read_file is capped at ${MAX_READ_BYTES / 1024} KB. Use tail_logs for logs.`);
     if (bytes.subarray(0, 8192).includes(0)) throw new GuardError(`Refused: ${p} looks binary; read_file only returns text.`);
     return text(`${t.name}:${p}\n\n${redactConfigSecrets(new TextDecoder().decode(bytes))}`);
+  });
+
+  tool('check_updates', {
+    title: 'Check for updates',
+    description: 'Read-only. Find addon and server-software updates from the update messages plugins/mods/Paper print at boot (the last boot\'s log is located automatically, since latest.log rotates daily). Each is marked auto-updatable (Modrinth/Hangar link, or exact Modrinth match by file hash; use update_addons) or manual, with PAID/premium ones flagged. notify: true also posts a summary to the configured Discord webhook.',
+  }, { server: serverArg, notify: z.boolean().optional() }, async ({ server: s, notify }) => {
+    const t = target(s);
+    const r = await updateReport(t);
+    const auto = r.entries.filter((e) => e.update === 'auto');
+    const manual = r.entries.filter((e) => e.update === 'manual');
+    let notified: string | undefined;
+    if (notify) {
+      if (!deps.discordWebhook) notified = 'not sent: no Discord webhook configured (settings: updates.discordWebhook)';
+      else if (r.entries.length === 0) notified = 'not sent: nothing to report';
+      else {
+        try { await sendDiscord(deps.discordWebhook, updateSummary(t.name, r.entries), { allowHosts: deps.discordAllowHosts }); notified = 'sent to Discord'; } catch (err) { notified = `Discord failed: ${errorText(err)}`; }
+      }
+    }
+    return json({
+      server: t.name,
+      boot_log: r.bootFound ? r.bootLog : `${r.bootLog} (no boot lines found; the server may not have been restarted recently)`,
+      summary: r.entries.length === 0
+        ? 'No update messages found in the boot log.'
+        : `${auto.length} auto-updatable (run update_addons), ${manual.length} need a manual update${manual.some((e) => e.paid === true) ? ` (${manual.filter((e) => e.paid === true).length} paid)` : ''}.`,
+      manual_updates_needed: manual.map((e) => ({ name: e.name, installed: e.installed, paid: e.paid ?? false, how: e.how, message: e.message })),
+      auto_updatable: auto.map((e) => ({ name: e.name, installed: e.installed, source: e.source, project: e.project, message: e.message })),
+      ignored: r.entries.filter((e) => e.update === 'ignored').map((e) => e.name),
+      notification: notified,
+      note: 'Only addons that print an update message at boot are listed. Plugins without an update checker will not appear.',
+    });
   });
 
   if (hasStaging) {
@@ -404,41 +453,73 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     confirm: confirmArg,
   }, async ({ project, version, source, server: s, confirm }) => {
     const { t, backupFirst } = addonTarget(s);
-    let plan: { dir: 'plugins' | 'mods'; resolved: Awaited<ReturnType<Marketplace['resolve']>>; bytes: Uint8Array; info: AddonInfo; replaces: AddonInfo[]; same?: AddonInfo } | undefined;
-    const describe = () => {
-      const p = plan!;
-      return [
-        `${p.resolved.projectName} ${p.resolved.version} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${t.name}`,
-        `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`,
-        p.replaces.length ? `Replaces (moved to ${p.dir}/disabled/): ${p.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : 'Replaces: nothing',
-        p.resolved.requiredDependencies.length ? `Required dependencies (not installed automatically): ${p.resolved.requiredDependencies.join(', ')}` : '',
-        backupFirst ? 'A full backup is created first; nothing is changed if it fails.' : '',
-      ].filter(Boolean).join('\n');
-    };
+    let plan: InstallPlan | undefined;
     return mutate({
       tool: 'install_addon', target: t, args: { project, version, source }, confirm,
       validate: async () => {
-        const pf = await platformOf(t);
-        const dir = addonDirFor(pf.platform);
-        if (!dir) throw new GuardError(`Refused: detected platform is "${pf.platform}", which has no plugins/ or mods/ folder to install into.`);
-        const resolved = await market.resolve(project, pf.platform, pf.mcVersion, { version, source });
-        const bytes = await market.download(resolved);
-        const info = readAddon(`${dir}/${resolved.fileName}`, bytes);
-        const existing = (await listAddons(t))[dir] ?? [];
-        const same = existing.find((a) => (a.id === info.id || a.file === `${dir}/${resolved.fileName}`) && a.version === info.version);
-        const replaces = existing.filter((a) => (a.id === info.id || a.file === `${dir}/${resolved.fileName}`) && a !== same);
-        plan = { dir, resolved, bytes, info, replaces, same };
+        plan = await planInstall(market, await platformOf(t), await listAddons(t), project, { version, source });
       },
-      preview: async () => (plan!.same ? `Already installed: ${plan!.same.file} (${plan!.same.version}). Nothing would change.` : `Would install:\n${describe()}`),
+      preview: async () => (plan!.same ? `Already installed: ${plan!.same.file} (${plan!.same.version}). Nothing would change.` : `Would install:\n${describePlan(plan!, t.name, backupFirst)}`),
       run: async () => {
         const p = plan!;
         if (p.same) return `Already installed: ${p.same.file} (${p.same.version}). Nothing changed.`;
         const steps: string[] = [];
         if (backupFirst) steps.push(await backupStep(t, 'before install'));
-        for (const r of p.replaces) if (r.file !== `${p.dir}/${p.resolved.fileName}`) steps.push(`Moved ${r.file} → ${await disableJar(t, p.dir, r.file.split('/')[1]!)}`);
-        await t.panel.upload(`/${p.dir}`, p.resolved.fileName, p.bytes);
-        steps.push(`Uploaded ${p.dir}/${p.resolved.fileName}`);
-        return `Installed on ${t.name}:\n${describe()}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
+        steps.push(...(await applyInstall(t.panel, p)));
+        return `Installed on ${t.name}:\n${describePlan(p, t.name, backupFirst)}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
+      },
+    });
+  });
+
+  tool('update_addons', {
+    title: 'Update addons',
+    description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar only; hash-verified and checked against platform + MC version). Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and one successful backup first.',
+    destructive: true,
+  }, {
+    only: z.array(z.string()).optional().describe('Plugin/mod names to update; default: every auto-updatable one'),
+    server: serverArg,
+    confirm: confirmArg,
+  }, async ({ only, server: s, confirm }) => {
+    const { t, backupFirst } = addonTarget(s);
+    let plans: { entry: UpdateEntry; plan?: InstallPlan; skipped?: string }[] = [];
+    let manual: UpdateEntry[] = [];
+    const describe = () => [
+      ...plans.map(({ entry, plan, skipped }) => skipped ? `• ${entry.name}: skipped (${skipped})` : plan!.same ? `• ${entry.name}: already ${plan!.same.version}` : `• ${describePlan(plan!, t.name, false).split('\n').slice(0, 3).join('\n  ')}`),
+      ...(manual.length ? ['', 'Need a manual update (not touched):', ...manual.map((e) => `• ${e.name}: ${e.how}`)] : []),
+      backupFirst ? '\nA full backup is created first; nothing is changed if it fails.' : '',
+    ].join('\n');
+    return mutate({
+      tool: 'update_addons', target: t, args: { only }, confirm,
+      validate: async () => {
+        const report = await updateReport(t);
+        const wanted = (e: UpdateEntry) => !only || only.some((n) => n.toLowerCase() === e.name.toLowerCase());
+        manual = report.entries.filter((e) => e.update === 'manual' && wanted(e));
+        const auto = report.entries.filter((e) => e.update === 'auto' && wanted(e)).slice(0, 25);
+        if (auto.length === 0) throw new GuardError(`Nothing to auto-update on ${t.name}.${manual.length ? ` ${manual.length} addon(s) need a manual update; see check_updates.` : ''}`);
+        const pf = await platformOf(t);
+        const existing = await listAddons(t);
+        plans = await mapLimit(auto, 2, async (entry) => {
+          try {
+            return { entry, plan: await planInstall(market, pf, existing, entry.project!, { source: entry.source }) };
+          } catch (err) {
+            return { entry, skipped: errorText(err) };
+          }
+        });
+      },
+      preview: async () => `Would update on LIVE:\n${describe()}`,
+      run: async () => {
+        const steps: string[] = [];
+        const todo = plans.filter((p) => p.plan && !p.plan.same);
+        if (todo.length === 0) return `Nothing to change on ${t.name}.\n${describe()}`;
+        if (backupFirst) steps.push(await backupStep(t, 'before updates'));
+        for (const { entry, plan } of todo) {
+          try {
+            steps.push(...(await applyInstall(t.panel, plan!)));
+          } catch (err) {
+            steps.push(`${entry.name}: FAILED: ${errorText(err)}`);
+          }
+        }
+        return `Updates on ${t.name}:\n${describe()}\n\n${steps.join('\n')}\n\nRestart the server to load the new versions.`;
       },
     });
   });
@@ -464,7 +545,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       run: async () => {
         const steps: string[] = [];
         if (backupFirst) steps.push(await backupStep(t, 'before remove'));
-        steps.push(`Moved ${jar!.dir}/${jar!.name} → ${await disableJar(t, jar!.dir, jar!.name)}`);
+        steps.push(`Moved ${jar!.dir}/${jar!.name} → ${await disableJar(t.panel, jar!.dir, jar!.name)}`);
         return `${steps.join('\n')}\n\nRestart the server to unload it. To undo, move it back from disabled/.`;
       },
     });
@@ -540,7 +621,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
           const pl = plan!;
           const steps = [await backupStep(lv, 'before promote')];
           if (pl.jar) {
-            for (const r of pl.replaces) steps.push(`Moved ${r.file} → ${await disableJar(lv, pl.jar.dir, r.file.split('/')[1]!)}`);
+            for (const r of pl.replaces) steps.push(`Moved ${r.file} → ${await disableJar(lv.panel, pl.jar.dir, r.file.split('/')[1]!)}`);
             await lv.panel.upload(`/${pl.jar.dir}`, pl.jar.name, pl.bytes);
           } else {
             await lv.panel.writeText(pl.p, new TextDecoder().decode(pl.bytes));

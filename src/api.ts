@@ -35,6 +35,7 @@ export interface ClientOptions {
   retries?: number;
   baseDelayMs?: number;
   log?: (line: string) => void; // defaults to stderr (stdout belongs to the MCP transport)
+  secrets?: string[]; // other values to redact everywhere (e.g. the Discord webhook URL)
 }
 
 export function makeRedactor(secrets: string[]): (text: string) => string {
@@ -67,7 +68,7 @@ export class PteroClient {
     this.timeoutMs = opts.timeoutMs ?? 20_000;
     this.retries = opts.retries ?? 3;
     this.baseDelayMs = opts.baseDelayMs ?? 500;
-    this.redact = makeRedactor([opts.clientKey]);
+    this.redact = makeRedactor([opts.clientKey, ...(opts.secrets ?? []).filter(Boolean)]);
     const sink = opts.log ?? ((l: string) => process.stderr.write(l + '\n'));
     this.log = (l) => sink(this.redact(l));
   }

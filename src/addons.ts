@@ -1,5 +1,6 @@
 // Read addon metadata from plugin and mod jars.
 
+import { createHash } from 'node:crypto';
 import { Zip } from './zip.ts';
 
 export type AddonKind = 'bukkit-plugin' | 'paper-plugin' | 'fabric-mod' | 'quilt-mod' | 'forge-mod' | 'neoforge-mod' | 'unknown';
@@ -12,11 +13,21 @@ export interface AddonInfo {
   version: string;
   main?: string; // plugin main class (used to attribute stack traces)
   packages?: string[]; // package prefixes that belong to this addon
+  sha1?: string; // of the whole jar (Modrinth looks files up by hash)
+  sha512?: string;
   error?: string;
 }
 
-/** Parse addon metadata from jar bytes. Never throws: unreadable jars come back as kind "unknown". */
+/** Parse addon metadata from jar bytes, plus the jar hashes. Never throws: unreadable jars come back as kind "unknown". */
 export function readAddon(file: string, bytes: Uint8Array): AddonInfo {
+  return {
+    ...parseAddon(file, bytes),
+    sha1: createHash('sha1').update(bytes).digest('hex'),
+    sha512: createHash('sha512').update(bytes).digest('hex'),
+  };
+}
+
+function parseAddon(file: string, bytes: Uint8Array): AddonInfo {
   const fallback: AddonInfo = { file, kind: 'unknown', id: baseName(file).toLowerCase(), name: baseName(file), version: '?' };
   let zip: Zip;
   try {

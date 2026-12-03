@@ -10,12 +10,13 @@ import { PteroClient } from '../src/api.ts';
 import { loadConfig } from '../src/config.ts';
 import { AuditLog, SessionLimits } from '../src/guards.ts';
 import { Marketplace } from '../src/marketplace.ts';
+import type { Override } from '../src/settings.ts';
 import { registerTools } from '../src/tools.ts';
 import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
@@ -36,6 +37,9 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     ping: async () => ({ version: undefined, online: 3, max: 20 }),
     backup: { pollMs: 5, timeoutMs: 2000 },
     consoleCollectMs: 10,
+    overrides: opts.overrides,
+    discordWebhook: opts.webhook ? `${mock.url}/api/webhooks/123/secret-webhook-token` : undefined,
+    discordAllowHosts: [mock.host],
   });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'test', version: '0' });

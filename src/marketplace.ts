@@ -145,8 +145,32 @@ export class Marketplace {
     return bytes;
   }
 
-  private async json(url: string): Promise<any> {
-    const res = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': 'ptero-mcp (github.com/toxiicxmonster/ptero-mcp)' }, signal: AbortSignal.timeout(this.timeoutMs) });
+  // ---- update lookups (read-only) ----
+
+  /** Modrinth versions for installed files, by sha512: { current, latest } where latest matches loaders + MC version. */
+  async modrinthByHash(sha512s: string[], loaders: string[], mc: string): Promise<Map<string, { current: any; latest?: any }>> {
+    const out = new Map<string, { current: any; latest?: any }>();
+    if (sha512s.length === 0) return out;
+    const current = (await this.json(`${this.modrinthApi}/version_files`, { hashes: sha512s, algorithm: 'sha512' })) ?? {};
+    const known = sha512s.filter((h) => current[h]);
+    const latest = known.length
+      ? ((await this.json(`${this.modrinthApi}/version_files/update`, { hashes: known, algorithm: 'sha512', loaders, game_versions: [mc] })) ?? {})
+      : {};
+    for (const h of known) out.set(h, { current: current[h], latest: latest[h] });
+    return out;
+  }
+
+  private async json(url: string, postBody?: unknown): Promise<any> {
+    const res = await fetch(url, {
+      method: postBody ? 'POST' : 'GET',
+      body: postBody ? JSON.stringify(postBody) : undefined,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'ptero-mcp (github.com/toxiicxmonster/ptero-mcp)',
+        ...(postBody ? { 'Content-Type': 'application/json' } : {}),
+      },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
     if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`${new URL(url).host} returned HTTP ${res.status}`);
     return res.json();
