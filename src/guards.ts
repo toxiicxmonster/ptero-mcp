@@ -117,7 +117,7 @@ export function checkCommand(input: string): string {
 // ---- secrets in config files ---------------------------------------------------
 
 export const REDACTION_MARKER = '<redacted by ptero-mcp>';
-const SECRET_KEY = /(token|password|passwd|secret|api[-_]?key|private[-_]?key|webhook|license[-_]?key|rcon)/i;
+const SECRET_KEY = /(token|password|passwd|secret|api[-_]?key|private[-_]?key|webhook|license[-_]?key)/i;
 
 /** Hide values of secret-looking keys in yml/properties/json/toml text so they never reach the model. */
 export function redactConfigSecrets(text: string): string {

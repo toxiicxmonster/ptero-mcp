@@ -54,7 +54,9 @@ matching update to the tests and this file.
    never deleted.
 6. **Downloads come only from Modrinth or Hangar,** through their APIs. The download host must be on the CDN
    allowlist, the marketplace-reported hash must match, and the loader and MC version must match
-   `detect_platform`.
+   `detect_platform`. The one exception, approved by the owner on 2026-12-03: **Geyser and Floodgate only** may
+   come from GeyserMC's official download API (`download.geysermc.org`), verified against the SHA-256 it
+   publishes, with the MC version checked against the project's Hangar listing.
 7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted.
 8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20).
 9. **Audit log:** append-only `audit.jsonl`. Every attempted, previewed, refused, completed and failed mutation

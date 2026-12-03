@@ -29,7 +29,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     ...(opts.allowServerProperties ? { ALLOW_READ_SERVER_PROPERTIES: 'true' } : {}),
   });
   const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 0, log: () => {} });
-  const market = new Marketplace({ modrinthApi: `${mock.url}/modrinth/v2`, hangarApi: `${mock.url}/hangar/api/v1`, allowedDownloadHosts: [mock.host] });
+  const market = new Marketplace({ modrinthApi: `${mock.url}/modrinth/v2`, hangarApi: `${mock.url}/hangar/api/v1`, geysermcApi: `${mock.url}/geysermc/v2`, allowedDownloadHosts: [mock.host] });
   const server = new McpServer({ name: 'ptero-mcp-test', version: '0' });
   const limits = new SessionLimits(cfg.maxWritesPerSession);
   registerTools(server, {

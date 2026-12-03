@@ -1,20 +1,27 @@
-// Resolve and download addons from Modrinth or Hangar ONLY. No arbitrary URLs: the download host must be
-// one of the marketplace CDNs, and the file hash the marketplace API reports must match.
+// Resolve and download addons from Modrinth, Hangar, or GeyserMC's official download API (Geyser and Floodgate
+// only) ONLY. No arbitrary URLs: the download host must be on the allowlist, and the file hash the source's
+// API reports must match.
 
 import { createHash } from 'node:crypto';
 import { GuardError, safeJarName } from './guards.ts';
 import { COMPATIBLE_LOADERS, type Platform } from './platform.ts';
 
+export type Source = 'modrinth' | 'hangar' | 'geysermc';
+
+/** GeyserMC projects we may fetch from download.geysermc.org, and their Hangar slugs (used for MC-version metadata). */
+export const GEYSERMC_PROJECTS: Record<string, string> = { geyser: 'Geyser', floodgate: 'Floodgate' };
+
 export interface MarketplaceOptions {
   modrinthApi?: string;
   hangarApi?: string;
+  geysermcApi?: string;
   allowedDownloadHosts?: string[];
   timeoutMs?: number;
   maxBytes?: number;
 }
 
 export interface ResolvedAddon {
-  source: 'modrinth' | 'hangar';
+  source: Source;
   project: string;
   projectName: string;
   version: string;
@@ -31,12 +38,14 @@ export interface ResolvedAddon {
 const DEFAULTS = {
   modrinthApi: 'https://api.modrinth.com/v2',
   hangarApi: 'https://hangar.papermc.io/api/v1',
-  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io'],
+  geysermcApi: 'https://download.geysermc.org/v2',
+  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io', 'download.geysermc.org'],
 };
 
 export class Marketplace {
   private readonly modrinthApi: string;
   private readonly hangarApi: string;
+  private readonly geysermcApi: string;
   private readonly allowedHosts: Set<string>;
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
@@ -44,6 +53,7 @@ export class Marketplace {
   constructor(opts: MarketplaceOptions = {}) {
     this.modrinthApi = opts.modrinthApi ?? DEFAULTS.modrinthApi;
     this.hangarApi = opts.hangarApi ?? DEFAULTS.hangarApi;
+    this.geysermcApi = opts.geysermcApi ?? DEFAULTS.geysermcApi;
     this.allowedHosts = new Set(opts.allowedDownloadHosts ?? DEFAULTS.allowedDownloadHosts);
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.maxBytes = opts.maxBytes ?? 100 * 1024 * 1024;
@@ -53,24 +63,62 @@ export class Marketplace {
    * Find the newest (or the requested) version of `project` that runs on this platform and MC version.
    * Throws GuardError when the project exists but no version matches.
    */
-  async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: 'modrinth' | 'hangar' } = {}): Promise<ResolvedAddon> {
+  async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: Source } = {}): Promise<ResolvedAddon> {
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(project)) throw new GuardError('Project must be a Modrinth or Hangar slug (letters, digits, - _ .).');
     const loaders = COMPATIBLE_LOADERS[platform];
     if (loaders.length === 0) throw new GuardError(`Refused: the server platform is "${platform}", which cannot load plugins or mods.`);
     if (!mcVersion) throw new GuardError('Refused: the Minecraft version could not be detected, so compatibility cannot be checked.');
 
-    const sources = opts.source ? [opts.source] : (['modrinth', 'hangar'] as const);
+    const geyser = GEYSERMC_PROJECTS[project.toLowerCase()] !== undefined;
+    // Geyser/Floodgate: GeyserMC's own site first (it has the newest builds), then the marketplaces.
+    const sources: Source[] = opts.source ? [opts.source] : geyser ? ['geysermc', 'modrinth', 'hangar'] : ['modrinth', 'hangar'];
     const notFound: string[] = [];
+    let incompatible: GuardError | undefined;
     for (const source of sources) {
       if (source === 'hangar' && !loaders.includes('paper')) {
         if (opts.source === 'hangar') throw new GuardError(`Refused: Hangar only hosts Paper plugins; this server is ${platform}.`);
         continue;
       }
-      const r = source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version) : await this.resolveHangar(project, mcVersion, opts.version);
-      if (r) return r;
-      notFound.push(source);
+      if (source === 'geysermc' && (!geyser || !loaders.includes('spigot') || opts.version)) {
+        if (opts.source === 'geysermc') throw new GuardError('Refused: GeyserMC downloads are only used for the latest Geyser/Floodgate on Paper/Spigot servers.');
+        continue;
+      }
+      try {
+        const r = source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version)
+          : source === 'hangar' ? await this.resolveHangar(project, mcVersion, opts.version)
+          : await this.resolveGeyserMC(project.toLowerCase(), mcVersion);
+        if (r) return r;
+        notFound.push(source);
+      } catch (err) {
+        // A source that has the project but no compatible file: remember why, and try the next source.
+        if (!(err instanceof GuardError) || opts.source) throw err;
+        incompatible ??= err;
+      }
     }
-    throw new GuardError(`Project "${project}" was not found on ${notFound.join(' or ')}.`);
+    throw incompatible ?? new GuardError(`Project "${project}" was not found on ${notFound.join(' or ')}.`);
+  }
+
+  /**
+   * Latest Geyser/Floodgate build from GeyserMC's download API (published SHA-256 per file). That API does not
+   * say which Minecraft versions a build supports, so compatibility comes from the same project's Hangar metadata.
+   */
+  private async resolveGeyserMC(project: string, mc: string): Promise<ResolvedAddon | undefined> {
+    const hangarSlug = GEYSERMC_PROJECTS[project];
+    if (!hangarSlug) return undefined;
+    const build = await this.json(`${this.geysermcApi}/projects/${project}/versions/latest/builds/latest`);
+    const file = build?.downloads?.spigot;
+    if (!build?.version || !build?.build || !file?.name || !file?.sha256) return undefined;
+    const hangar = await this.json(`${this.hangarApi}/projects/${hangarSlug}/versions?limit=5&platform=PAPER`);
+    const supported: string[] = [...new Set((hangar?.result ?? []).flatMap((v: any) => v.platformDependencies?.PAPER ?? []))] as string[];
+    if (!supported.includes(mc)) {
+      throw new GuardError(`Refused: ${build.project_name ?? project} ${build.version} is not listed for Minecraft ${mc} (GeyserMC/Hangar list ${supported.slice(-5).join(', ') || '?'}).`);
+    }
+    return {
+      source: 'geysermc', project, projectName: build.project_name ?? hangarSlug, version: `${build.version}-b${build.build}`, channel: 'release',
+      fileName: safeJarName(file.name),
+      url: `${this.geysermcApi}/projects/${project}/versions/${encodeURIComponent(build.version)}/builds/${build.build}/downloads/spigot`,
+      hash: { algorithm: 'sha256', value: file.sha256 }, loaders: ['spigot', 'paper'], gameVersions: supported, requiredDependencies: [],
+    };
   }
 
   private async resolveModrinth(slug: string, loaders: string[], mc: string, wanted?: string): Promise<ResolvedAddon | undefined> {
@@ -133,16 +181,16 @@ export class Marketplace {
   /** Download a resolved addon and verify host, size and hash. */
   async download(addon: ResolvedAddon): Promise<Uint8Array> {
     const url = new URL(addon.url);
-    if (!this.allowedHosts.has(url.host)) throw new GuardError(`Refused: download host ${url.host} is not a Modrinth/Hangar CDN.`);
+    if (!this.allowedHosts.has(url.host)) throw new GuardError(`Refused: download host ${url.host} is not an allowed marketplace host.`);
     if (addon.size !== undefined && addon.size > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
-    const res = await this.fetchRetry(url, { redirect: 'manual' }, this.timeoutMs * 4);
+    const res = await this.fetchRetry(url, { redirect: 'manual' }, this.timeoutMs * 4, 'bytes');
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
-      if (!loc || !this.allowedHosts.has(new URL(loc, url).host)) throw new GuardError('Refused: download redirected off the marketplace CDN.');
+      if (!loc || !this.allowedHosts.has(new URL(loc, url).host)) throw new GuardError('Refused: download redirected off the allowed marketplace hosts.');
       return this.download({ ...addon, url: new URL(loc, url).toString() });
     }
     if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const bytes = res.body as Uint8Array;
     if (bytes.length > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
     const actual = createHash(addon.hash.algorithm).update(bytes).digest('hex');
     if (actual.toLowerCase() !== addon.hash.value.toLowerCase()) {
@@ -175,17 +223,22 @@ export class Marketplace {
         'User-Agent': 'ptero-mcp (github.com/toxiicxmonster/ptero-mcp)',
         ...(postBody ? { 'Content-Type': 'application/json' } : {}),
       },
-    }, this.timeoutMs);
+    }, this.timeoutMs, 'text');
     if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`${new URL(url).host} returned HTTP ${res.status}`);
-    return res.json();
+    try {
+      return JSON.parse(res.body as string);
+    } catch {
+      throw new Error(`${new URL(url).host} returned invalid JSON`);
+    }
   }
 
   /**
    * fetch with a timeout and up to `retries` retries on timeouts, network errors, 429 and 5xx.
+   * The body is read inside the retry loop too, because the timeout also covers a slow body.
    * Every marketplace request is a lookup or download (the POSTs are hash lookups), so retrying is safe.
    */
-  private async fetchRetry(url: string | URL, init: RequestInit, timeoutMs: number, retries = 3): Promise<Response> {
+  private async fetchRetry(url: string | URL, init: RequestInit, timeoutMs: number, read: 'text' | 'bytes', retries = 3): Promise<{ status: number; ok: boolean; headers: Headers; body: string | Uint8Array }> {
     const host = new URL(url).host;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -195,7 +248,8 @@ export class Marketplace {
           await sleep(backoff(attempt, Number(res.headers.get('retry-after'))));
           continue;
         }
-        return res;
+        const body = res.status >= 300 && res.status < 400 ? '' : read === 'bytes' ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+        return { status: res.status, ok: res.ok, headers: res.headers, body };
       } catch (err) {
         if (attempt >= retries) {
           const why = err instanceof Error && err.name === 'TimeoutError' ? `timed out after ${timeoutMs / 1000}s` : String(err instanceof Error ? err.message : err);

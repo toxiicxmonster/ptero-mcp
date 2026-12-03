@@ -267,3 +267,31 @@ test('diff_staging_vs_live and diagnose_errors', async () => {
     await h.close();
   }
 });
+
+test('GeyserMC source: only Geyser/Floodgate, MC version checked via Hangar, hash verified', async () => {
+  const staging = paper('S');
+  const fg = makeZip({ 'plugin.yml': 'name: floodgate\nversion: 2.2.5\nmain: org.geysermc.floodgate.SpigotPlugin\n' });
+  const hangarMeta = (v: string[]) => ({ name: 'Floodgate', versions: [{ version: 'Floodgate', loaders: ['paper'], gameVersions: v, fileName: 'x.jar', bytes: fg }] });
+  const h = await setup({
+    servers: { live0001: paper('L'), stag0001: staging },
+    geysermc: { floodgate: { version: '2.2.5', build: 141, bytes: fg }, geyser: { version: '2.12.1', build: 1317, bytes: fg, badHash: true }, exampleplugin: { version: '9', build: 1, bytes: fg } },
+    hangar: { Floodgate: hangarMeta(['1.21.3', '1.21.4']), Geyser: hangarMeta(['1.21.4']) },
+  });
+  try {
+    const r = await h.call('install_addon', { project: 'floodgate' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /2\.2\.5-b141 from geysermc/);
+    assert.ok(staging.files.has('/plugins/floodgate-spigot.jar'));
+
+    const bad = await h.call('install_addon', { project: 'geyser' });
+    assert.equal(bad.isError, true);
+    assert.match(bad.text, /sha256 .* does not match/);
+
+    // Any other project never comes from GeyserMC, even if that API would serve it.
+    const other = await h.call('install_addon', { project: 'exampleplugin' });
+    assert.equal(other.isError, true);
+    assert.ok(!h.mock.requests.some((q) => q.includes('/geysermc/v2/projects/exampleplugin')));
+  } finally {
+    await h.close();
+  }
+});

@@ -44,6 +44,8 @@ export interface MockOptions {
   modrinth?: Record<string, { title: string; versions: MarketVersion[] }>;
   hangar?: Record<string, { name: string; versions: MarketVersion[] }>;
   /** sha512 of an installed jar -> Modrinth version info (for /version_files and /version_files/update). */
+  /** GeyserMC download API: project -> latest build (spigot download). */
+  geysermc?: Record<string, { version: string; build: number; bytes: Uint8Array; badHash?: boolean }>;
   modrinthByHash?: Record<string, { current: { id: string; project_id: string; version_number: string }; latest?: { id: string; project_id: string; version_number: string } }>;
 }
 
@@ -109,6 +111,17 @@ export async function startMockPanel(opts: MockOptions) {
             fileInfo: { name: v.fileName, sizeBytes: v.bytes.length, sha256Hash: v.badHash ? '00'.repeat(32) : createHash('sha256').update(v.bytes).digest('hex') } } },
         };
       }) });
+    }
+    m = /^\/geysermc\/v2\/projects\/([^/]+)\/versions\/([^/]+)\/builds\/([^/]+)(\/downloads\/spigot)?$/.exec(p);
+    if (m) {
+      const g = opts.geysermc?.[m[1]!];
+      if (!g) return send(res, 404, {});
+      if (m[4]) {
+        res.writeHead(200, { 'content-type': 'application/java-archive' });
+        return res.end(g.bytes);
+      }
+      return send(res, 200, { project_id: m[1], project_name: m[1] === 'floodgate' ? 'Floodgate' : 'Geyser', version: g.version, build: g.build,
+        downloads: { spigot: { name: `${m[1]}-spigot.jar`, sha256: g.badHash ? '00'.repeat(32) : createHash('sha256').update(g.bytes).digest('hex') } } });
     }
     m = /^\/cdn\/(.+)$/.exec(p);
     if (m) {
