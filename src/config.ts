@@ -5,13 +5,14 @@ export type ServerName = 'live' | 'staging';
 export interface Config {
   panelUrl: string; // e.g. https://panel.example.com (no trailing slash)
   clientKey: string; // ptlc_...
-  servers: Record<ServerName, string>; // short server identifiers
+  servers: { live: string; staging?: string }; // short server identifiers; staging is optional but recommended
   readOnly: boolean;
 }
 
 export class ConfigError extends Error {}
 
-const REQUIRED = ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID', 'STAGING_SERVER_ID'] as const;
+const REQUIRED = ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID'] as const;
+const PLACEHOLDER = /x{6,}|^y{8}$|example.com/i;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const missing = REQUIRED.filter((k) => !env[k]?.trim());
@@ -19,7 +20,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError(`Missing required environment variable(s): ${missing.join(', ')}. See .env.example.`);
   }
   const get = (k: (typeof REQUIRED)[number]) => env[k]!.trim();
-  const placeholders = REQUIRED.filter((k) => /x{6,}|^y{8}$|example.com/i.test(get(k)));
+  const staging = env.STAGING_SERVER_ID?.trim() || undefined;
+  const placeholders: string[] = REQUIRED.filter((k) => PLACEHOLDER.test(get(k)));
+  if (staging && PLACEHOLDER.test(staging)) placeholders.push('STAGING_SERVER_ID (set it or remove the line)');
   if (placeholders.length > 0) {
     throw new ConfigError(`Still set to the .env.example placeholder: ${placeholders.join(', ')}. Fill in your real values.`);
   }
@@ -45,12 +48,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   const live = get('LIVE_SERVER_ID');
-  const staging = get('STAGING_SERVER_ID');
   if (live === staging) {
     throw new ConfigError('LIVE_SERVER_ID and STAGING_SERVER_ID must be different servers.');
   }
   for (const [name, id] of [['LIVE_SERVER_ID', live], ['STAGING_SERVER_ID', staging]] as const) {
-    if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new ConfigError(`${name} contains unexpected characters.`);
+    if (id !== undefined && !/^[a-zA-Z0-9-]+$/.test(id)) throw new ConfigError(`${name} contains unexpected characters.`);
   }
 
   const ro = (env.READ_ONLY ?? 'true').trim().toLowerCase();
@@ -61,7 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     panelUrl: url.origin + url.pathname.replace(/\/+$/, ''),
     clientKey,
-    servers: { live, staging },
+    servers: staging ? { live, staging } : { live },
     readOnly: ro !== 'false',
   };
 }

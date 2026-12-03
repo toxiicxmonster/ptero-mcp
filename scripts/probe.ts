@@ -1,7 +1,8 @@
 // Step 1 API discovery. Run: npm run probe   (reads .env if present)
 //
-// Calls every endpoint the planned tools need against the STAGING server only,
-// using only read-only requests, and prints status codes and response shapes.
+// Calls every endpoint the planned tools need against the STAGING server, or against
+// LIVE only when run with --live and no staging server is configured.
+// Uses only read-only requests and prints status codes and response shapes.
 // It never sends console commands, writes files, creates backups or changes power state.
 // Results are also written to probe-output.json (gitignored).
 
@@ -18,7 +19,20 @@ try {
   process.exit(1);
 }
 const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 2 });
-const id = cfg.servers.staging; // the ONLY server this script touches
+const useLive = process.argv.includes('--live');
+if (cfg.servers.staging && useLive) {
+  console.error('A staging server is configured, so --live is refused. The probe always uses staging when it exists.');
+  process.exit(1);
+}
+if (!cfg.servers.staging && !useLive) {
+  console.error(
+    'No STAGING_SERVER_ID is set. Run "npm run probe -- --live" to probe the live server read-only ' +
+      '(GET requests only, no writes, no console commands), or set STAGING_SERVER_ID.',
+  );
+  process.exit(1);
+}
+const target = cfg.servers.staging ? 'STAGING' : 'LIVE (read-only, --live)';
+const id: string = cfg.servers.staging ?? cfg.servers.live; // the ONLY server this script touches
 const S = `/servers/${id}`;
 
 interface Check { name: string; request: string; status: number | string; ms?: number; shape?: unknown; notes?: string[] }
@@ -69,11 +83,16 @@ const entriesOf = (r?: ApiResponse): { name: string; is_file: boolean; size: num
 
 await check('account (key works)', 'GET', '/account', undefined, 'json', (r) => [`admin flag: ${r.data?.attributes?.admin}`]);
 
+// Admin accounts only see servers they don't own with ?type=admin; check both.
+await check('server list, admin view (?type=admin)', 'GET', '', { type: 'admin' }, 'json', (r) => {
+  const ids = (r.data?.data ?? []).map((s: any) => s.attributes?.identifier);
+  return [`${ids.length} server(s) visible`, `live id visible: ${ids.includes(cfg.servers.live)}`];
+});
 await check('server list (key can see these)', 'GET', '', undefined, 'json', (r) => {
   const ids = (r.data?.data ?? []).map((s: any) => s.attributes?.identifier);
   return [
     `${ids.length} server(s) visible`,
-    `staging id visible: ${ids.includes(cfg.servers.staging)}`,
+    `staging id visible: ${cfg.servers.staging ? ids.includes(cfg.servers.staging) : '(none configured)'}`,
     `live id visible: ${ids.includes(cfg.servers.live)}`,
   ];
 });
@@ -243,7 +262,7 @@ async function probeWebsocket(socketUrl: string, token: string): Promise<Check> 
 
 // ---- report ---------------------------------------------------------------------
 
-console.log(`\nPterodactyl API probe: ${cfg.panelUrl}  (STAGING server ${id})\n`);
+console.log(`\nPterodactyl API probe: ${cfg.panelUrl}  (${target} server ${id})\n`);
 for (const r of results) {
   const mark = typeof r.status === 'number' ? (r.status < 300 ? 'OK ' : 'ERR') : r.status === 'auth success' ? 'OK ' : '-- ';
   console.log(`${mark} [${r.status}] ${r.name}${r.ms !== undefined ? ` (${r.ms}ms)` : ''}`);
