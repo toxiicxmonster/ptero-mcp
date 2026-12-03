@@ -1,0 +1,232 @@
+// A tiny in-memory Pterodactyl panel + Wings + Modrinth + Hangar, on plain node:http.
+// Tests must never reach the real panel or real marketplaces: everything points at this server.
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+
+export const KEY = 'ptlc_TESTKEY0123456789abcdef';
+
+export interface MockServer {
+  name: string;
+  egg: string;
+  startup: Record<string, string>;
+  files: Map<string, Uint8Array>; // "/plugins/x.jar" -> bytes; folders are implied
+  dirs: Set<string>; // explicit (possibly empty) folders, e.g. "/plugins"
+  backups: { uuid: string; name: string; is_successful: boolean; is_locked: boolean; checksum: string | null; bytes: number; created_at: string; completed_at: string | null }[];
+  backupLimit: number;
+  failNextBackup?: boolean;
+  power: string[];
+  commands: string[];
+  state: string;
+}
+
+export function mockServer(name: string, egg: string, files: Record<string, string | Uint8Array>, startup: Record<string, string> = {}): MockServer {
+  const m = new Map<string, Uint8Array>();
+  for (const [p, v] of Object.entries(files)) m.set(p, typeof v === 'string' ? new TextEncoder().encode(v) : v);
+  return { name, egg, startup, files: m, dirs: new Set(), backups: [], backupLimit: 4, power: [], commands: [], state: 'running' };
+}
+
+export interface MarketVersion {
+  version: string;
+  loaders: string[];
+  gameVersions: string[];
+  fileName: string;
+  bytes: Uint8Array;
+  badHash?: boolean;
+}
+
+export interface MockOptions {
+  servers: Record<string, MockServer>;
+  modrinth?: Record<string, { title: string; versions: MarketVersion[] }>;
+  hangar?: Record<string, { name: string; versions: MarketVersion[] }>;
+}
+
+export async function startMockPanel(opts: MockOptions) {
+  const requests: string[] = [];
+  const cdn = new Map<string, Uint8Array>();
+  let base = '';
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x');
+    requests.push(`${req.method} ${url.pathname}${url.search}`);
+    try {
+      await route(req, res, url);
+    } catch (err) {
+      send(res, 500, { errors: [{ code: 'MockError', detail: String(err) }] });
+    }
+  });
+
+  async function route(req: IncomingMessage, res: ServerResponse, url: URL) {
+    const p = url.pathname;
+
+    // ---- marketplaces (no auth) ----
+    let m = /^\/modrinth\/v2\/project\/([^/]+)(\/version)?$/.exec(p);
+    if (m) {
+      const proj = opts.modrinth?.[m[1]!];
+      if (!proj) return send(res, 404, { error: 'not_found' });
+      if (!m[2]) return send(res, 200, { slug: m[1], title: proj.title });
+      return send(res, 200, proj.versions.map((v, i) => {
+        cdn.set(`${m![1]}/${v.fileName}`, v.bytes);
+        return {
+          id: `v${i}`, version_number: v.version, name: v.version, loaders: v.loaders, game_versions: v.gameVersions, dependencies: [],
+          files: [{ primary: true, filename: v.fileName, url: `${base}/cdn/${m![1]}/${v.fileName}`, size: v.bytes.length,
+            hashes: { sha512: v.badHash ? 'ab'.repeat(64) : createHash('sha512').update(v.bytes).digest('hex'), sha1: createHash('sha1').update(v.bytes).digest('hex') } }],
+        };
+      }));
+    }
+    m = /^\/hangar\/api\/v1\/projects\/([^/]+)(\/versions)?$/.exec(p);
+    if (m) {
+      const proj = opts.hangar?.[m[1]!];
+      if (!proj) return send(res, 404, {});
+      if (!m[2]) return send(res, 200, { name: proj.name });
+      return send(res, 200, { result: proj.versions.map((v) => {
+        cdn.set(`${m![1]}/${v.fileName}`, v.bytes);
+        return {
+          name: v.version, platformDependencies: { PAPER: v.gameVersions }, pluginDependencies: {},
+          downloads: { PAPER: { downloadUrl: `${base}/cdn/${m![1]}/${v.fileName}`, externalUrl: null,
+            fileInfo: { name: v.fileName, sizeBytes: v.bytes.length, sha256Hash: v.badHash ? '00'.repeat(32) : createHash('sha256').update(v.bytes).digest('hex') } } },
+        };
+      }) });
+    }
+    m = /^\/cdn\/(.+)$/.exec(p);
+    if (m) {
+      const bytes = cdn.get(decodeURIComponent(m[1]!));
+      if (!bytes) return send(res, 404, {});
+      res.writeHead(200, { 'content-type': 'application/java-archive' });
+      return res.end(bytes);
+    }
+
+    // ---- Wings signed upload (token in query, no API key) ----
+    if (p === '/upload/file' && req.method === 'POST') {
+      const s = opts.servers[url.searchParams.get('server') ?? ''];
+      if (!s || url.searchParams.get('token') !== 'signed') return send(res, 401, {});
+      const form = await new Response((await body(req)) as BodyInit, { headers: { 'content-type': req.headers['content-type'] ?? '' } }).formData();
+      const dir = url.searchParams.get('directory') ?? '/';
+      for (const f of form.getAll('files') as File[]) s.files.set(`${dir.replace(/\/$/, '')}/${f.name}`, new Uint8Array(await f.arrayBuffer()));
+      res.writeHead(200);
+      return res.end();
+    }
+
+    // ---- client API (bearer auth) ----
+    if (req.headers.authorization !== `Bearer ${KEY}`) return send(res, 401, { errors: [{ code: 'AuthenticationException', detail: 'Unauthenticated.' }] });
+    m = /^\/api\/client\/servers\/([^/]+)(\/.*)?$/.exec(p);
+    if (!m) return send(res, 404, {});
+    const s = opts.servers[m[1]!];
+    if (!s) return send(res, 404, { errors: [{ code: 'NotFoundHttpException', detail: 'server not found' }] });
+    const sub = m[2] ?? '';
+    const q = (k: string) => url.searchParams.get(k) ?? '';
+
+    if (sub === '' && req.method === 'GET') {
+      return send(res, 200, { object: 'server', attributes: {
+        identifier: m[1], name: s.name, docker_image: 'ghcr.io/pterodactyl/yolks:java_21', invocation: 'java -jar server.jar',
+        limits: { memory: 4096 }, feature_limits: { backups: s.backupLimit }, sftp_details: { ip: '127.0.0.1', port: 2022 },
+        relationships: { egg: { object: 'egg', attributes: { name: s.egg } }, allocations: { object: 'list', data: [] } },
+      } });
+    }
+    if (sub === '/resources') return send(res, 200, { object: 'stats', attributes: { current_state: s.state, resources: { memory_bytes: 1e9, cpu_absolute: 12.5, disk_bytes: 2e9, uptime: 3_600_000 } } });
+    if (sub === '/startup') return send(res, 200, { object: 'list', data: Object.entries(s.startup).map(([k, v]) => ({ object: 'egg_variable', attributes: { env_variable: k, server_value: v } })), meta: {} });
+    if (sub === '/files/list') {
+      const dir = norm(q('directory'));
+      const children = new Map<string, { is_file: boolean; size: number }>();
+      for (const [f, b] of s.files) {
+        if (!f.startsWith(dir === '/' ? '/' : dir + '/')) continue;
+        const rest = f.slice(dir === '/' ? 1 : dir.length + 1).split('/');
+        if (rest.length === 1) children.set(rest[0]!, { is_file: true, size: b.length });
+        else if (!children.has(rest[0]!)) children.set(rest[0]!, { is_file: false, size: 4096 });
+      }
+      for (const d of s.dirs) {
+        if (d.startsWith(dir === '/' ? '/' : dir + '/')) {
+          const first = d.slice(dir === '/' ? 1 : dir.length + 1).split('/')[0]!;
+          if (!children.has(first)) children.set(first, { is_file: false, size: 4096 });
+        }
+      }
+      if (children.size === 0 && dir !== '/' && !s.dirs.has(dir)) return send(res, 404, { errors: [{ code: 'NotFound', detail: 'directory not found' }] });
+      return send(res, 200, { object: 'list', data: [...children].map(([name, e]) => ({ object: 'file_object', attributes: { name, ...e, modified_at: '2026-12-01T00:00:00+00:00' } })) });
+    }
+    if (sub === '/files/contents') {
+      const b = s.files.get(norm(q('file')));
+      if (!b) return send(res, 404, { errors: [{ code: 'NotFound', detail: 'file not found' }] });
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end(b);
+    }
+    if (sub === '/files/write' && req.method === 'POST') {
+      s.files.set(norm(q('file')), await body(req));
+      res.writeHead(204);
+      return res.end();
+    }
+    if (sub === '/files/upload') return send(res, 200, { object: 'signed_url', attributes: { url: `${base}/upload/file?token=signed&server=${m[1]}` } });
+    if (sub === '/files/create-folder' && req.method === 'POST') {
+      const b = JSON.parse(new TextDecoder().decode(await body(req)));
+      s.dirs.add(norm(`${b.root}/${b.name}`));
+      res.writeHead(204);
+      return res.end();
+    }
+    if (sub === '/files/rename' && req.method === 'PUT') {
+      const b = JSON.parse(new TextDecoder().decode(await body(req)));
+      for (const f of b.files) {
+        const from = norm(`${b.root}/${f.from}`);
+        const bytes = s.files.get(from);
+        if (!bytes) return send(res, 404, {});
+        s.files.delete(from);
+        s.files.set(norm(`${b.root}/${f.to}`), bytes);
+      }
+      res.writeHead(204);
+      return res.end();
+    }
+    if (sub === '/command' && req.method === 'POST') {
+      s.commands.push(JSON.parse(new TextDecoder().decode(await body(req))).command);
+      res.writeHead(204);
+      return res.end();
+    }
+    if (sub === '/power' && req.method === 'POST') {
+      s.power.push(JSON.parse(new TextDecoder().decode(await body(req))).signal);
+      res.writeHead(204);
+      return res.end();
+    }
+    if (sub === '/backups' && req.method === 'GET') return send(res, 200, { object: 'list', data: s.backups.map((b) => ({ object: 'backup', attributes: b })), meta: { backup_count: s.backups.length } });
+    if (sub === '/backups' && req.method === 'POST') {
+      if (s.backups.length >= s.backupLimit) return send(res, 400, { errors: [{ code: 'TooManyBackupsException', detail: 'limit reached' }] });
+      const b = { uuid: `b${s.backups.length + 1}`, name: JSON.parse(new TextDecoder().decode(await body(req))).name, is_successful: false, is_locked: false, checksum: null, bytes: 0, created_at: new Date().toISOString(), completed_at: null };
+      s.backups.push(b);
+      return send(res, 200, { object: 'backup', attributes: b });
+    }
+    m = /^\/backups\/([^/]+)$/.exec(sub);
+    if (m) {
+      const b = s.backups.find((x) => x.uuid === m![1]);
+      if (!b) return send(res, 404, {});
+      if (!b.completed_at) { // finishes on the first poll
+        b.completed_at = new Date().toISOString();
+        b.is_successful = !s.failNextBackup;
+        b.bytes = b.is_successful ? 123_456 : 0;
+        b.checksum = b.is_successful ? 'sha1:abc' : null;
+        s.failNextBackup = false;
+      }
+      return send(res, 200, { object: 'backup', attributes: b });
+    }
+    if (sub === '/websocket') return send(res, 200, { data: { token: 'eyJmock.eyJmock.sig', socket: 'ws://127.0.0.1:9/unreachable' } });
+    return send(res, 404, {});
+  }
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    url: base,
+    host: new URL(base).host,
+    requests,
+    close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
+  };
+}
+
+function send(res: ServerResponse, status: number, data: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(data));
+}
+
+async function body(req: IncomingMessage): Promise<Uint8Array> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
+const norm = (p: string) => '/' + p.split('/').filter(Boolean).join('/');

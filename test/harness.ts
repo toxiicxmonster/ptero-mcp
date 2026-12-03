@@ -1,0 +1,61 @@
+// Spin up the real tools against the mock panel through an in-memory MCP transport.
+
+import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { PteroClient } from '../src/api.ts';
+import { loadConfig } from '../src/config.ts';
+import { AuditLog, SessionLimits } from '../src/guards.ts';
+import { Marketplace } from '../src/marketplace.ts';
+import { registerTools } from '../src/tools.ts';
+import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
+
+export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
+
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number }) {
+  const mock = await startMockPanel(opts);
+  const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
+  const cfg = loadConfig({
+    PTERO_URL: mock.url,
+    PTERO_CLIENT_KEY: KEY,
+    LIVE_SERVER_ID: 'live0001',
+    ...(opts.staging === false ? {} : { STAGING_SERVER_ID: 'stag0001' }),
+    READ_ONLY: opts.readOnly ? 'true' : 'false',
+    MAX_WRITES_PER_SESSION: String(opts.maxWrites ?? 20),
+  });
+  const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 0, log: () => {} });
+  const market = new Marketplace({ modrinthApi: `${mock.url}/modrinth/v2`, hangarApi: `${mock.url}/hangar/api/v1`, allowedDownloadHosts: [mock.host] });
+  const server = new McpServer({ name: 'ptero-mcp-test', version: '0' });
+  const limits = new SessionLimits(cfg.maxWritesPerSession);
+  registerTools(server, {
+    cfg, api, market, limits,
+    audit: new AuditLog(auditFile, api.redact),
+    ping: async () => ({ version: undefined, online: 3, max: 20 }),
+    backup: { pollMs: 5, timeoutMs: 2000 },
+    consoleCollectMs: 10,
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'test', version: '0' });
+  await Promise.all([server.connect(a), client.connect(b)]);
+
+  return {
+    mock,
+    client,
+    /** Call a tool; returns its text and isError flag. */
+    async call(name: string, args: Record<string, unknown> = {}) {
+      const r = (await client.callTool({ name, arguments: args })) as { content: { type: string; text: string }[]; isError?: boolean };
+      return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError };
+    },
+    audit(): { tool: string; outcome: string; server?: string; args?: any; detail?: string }[] {
+      return existsSync(auditFile) ? readFileSync(auditFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    },
+    auditRaw: () => (existsSync(auditFile) ? readFileSync(auditFile, 'utf8') : ''),
+    async close() {
+      await client.close();
+      await mock.close();
+    },
+  };
+}

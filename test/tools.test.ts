@@ -1,0 +1,242 @@
+// End-to-end tool tests against the mock panel: confirm flow, guards through the tools, backups, installs.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, setup } from './harness.ts';
+import { mockServer, type MockServer } from './mock-panel.ts';
+import { makeZip } from './fixtures/make-fixtures.ts';
+
+const td = new TextDecoder();
+const paper = (name: string, extra: Record<string, string | Uint8Array> = {}) => mockServer(name, 'Paper', {
+  '/server.jar': 'x', '/eula.txt': 'eula=true', '/config/paper-global.yml': 'chunks: 8\n', '/versions/1.21.4/paper-1.21.4.jar': 'x',
+  '/plugins/example-plugin.jar': fixture('example-plugin.jar'),
+  '/plugins/ExamplePlugin/config.yml': 'greeting: hello\nbot-token: "s3cr3t-value"\n',
+  '/logs/latest.log': '[12:00:00 INFO]: player joined from /203.0.113.7:51234\n',
+  '/server.properties': 'rcon.password=x', '/world/level.dat': 'x',
+  ...extra,
+});
+const file = (s: MockServer, p: string) => (s.files.has(p) ? td.decode(s.files.get(p)) : undefined);
+const pluginJar = (version: string) => makeZip({ 'plugin.yml': `name: ExamplePlugin\nversion: ${version}\nmain: com.example.exampleplugin.ExamplePlugin\n` });
+
+test('read-only profile registers no write tools', async () => {
+  const h = await setup({ readOnly: true, servers: { live0001: paper('L'), stag0001: paper('S') } });
+  try {
+    const names = (await h.client.listTools()).tools.map((t) => t.name);
+    assert.ok(names.includes('read_file') && names.includes('diff_staging_vs_live'));
+    for (const w of ['send_command', 'write_file', 'install_addon', 'remove_addon', 'backup_then_restart', 'promote_file']) assert.ok(!names.includes(w), w);
+  } finally {
+    await h.close();
+  }
+});
+
+test('confirm flow: live write without confirm is only a preview, with confirm it writes', async () => {
+  const live = paper('L');
+  const h = await setup({ servers: { live0001: live, stag0001: paper('S') } });
+  try {
+    const args = { server: 'live', path: 'config/paper-global.yml', content: 'chunks: 12\n' };
+    const preview = await h.call('write_file', args);
+    assert.equal(preview.isError, false);
+    assert.match(preview.text, /PREVIEW ONLY/);
+    assert.match(preview.text, /-1: chunks: 8\n\+1: chunks: 12/);
+    assert.equal(file(live, '/config/paper-global.yml'), 'chunks: 8\n'); // unchanged
+
+    const done = await h.call('write_file', { ...args, confirm: true });
+    assert.equal(done.isError, false, done.text);
+    assert.equal(file(live, '/config/paper-global.yml'), 'chunks: 12\n');
+
+    // staging needs no confirm
+    const st = await h.call('write_file', { server: 'staging', path: 'plugins/ExamplePlugin/config.yml', content: 'greeting: hi\n' });
+    assert.equal(st.isError, false, st.text);
+
+    const outcomes = h.audit().filter((e) => e.tool === 'write_file').map((e) => `${e.server}:${e.outcome}`);
+    assert.deepEqual(outcomes, ['live:attempted', 'live:preview', 'live:attempted', 'live:completed', 'staging:attempted', 'staging:completed']);
+    assert.ok(!h.auditRaw().includes('chunks: 12'), 'file content is never logged verbatim');
+  } finally {
+    await h.close();
+  }
+});
+
+test('guards through the tools: protected paths, blocklist, redaction, write cap', async () => {
+  const staging = paper('S');
+  const h = await setup({ maxWrites: 2, servers: { live0001: paper('L'), stag0001: staging } });
+  try {
+    for (const path of ['world/level.dat', 'server.properties', '../../etc/passwd', 'plugins/example-plugin.jar']) {
+      const r = await h.call('write_file', { path, content: 'x' });
+      assert.equal(r.isError, true, path);
+    }
+    assert.equal((await h.call('read_file', { path: 'server.properties' })).isError, true);
+    assert.equal((await h.call('read_file', { path: 'world/level.dat' })).isError, true);
+
+    const cfg = await h.call('read_file', { path: 'plugins/ExamplePlugin/config.yml' });
+    assert.ok(!cfg.text.includes('s3cr3t-value') && cfg.text.includes('greeting: hello'));
+    const roundTrip = await h.call('write_file', { path: 'plugins/ExamplePlugin/config.yml', content: cfg.text.split('\n\n')[1]! });
+    assert.equal(roundTrip.isError, true, 'writing back redacted secrets is refused');
+    assert.match(file(staging, '/plugins/ExamplePlugin/config.yml')!, /s3cr3t-value/);
+
+    assert.match((await h.call('tail_logs', { lines: 5 })).text, /x\.x\.x\.x/);
+
+    for (const command of ['stop', 'op Steve', 'whitelist off', 'execute as @a run kill @s']) {
+      const r = await h.call('send_command', { command });
+      assert.equal(r.isError, true, command);
+    }
+    assert.deepEqual(staging.commands, []);
+    const ok = await h.call('send_command', { command: 'say hello' });
+    assert.equal(ok.isError, false, ok.text);
+    assert.deepEqual(staging.commands, ['say hello']);
+
+    assert.equal((await h.call('write_file', { path: 'bukkit.yml', content: 'a: 1\n' })).isError, false); // 2nd write
+    const capped = await h.call('write_file', { path: 'bukkit.yml', content: 'a: 2\n' });
+    assert.match(capped.text, /write cap \(2\)/);
+    assert.ok(h.audit().some((e) => e.outcome === 'refused' && /write cap/.test(e.detail ?? '')));
+  } finally {
+    await h.close();
+  }
+});
+
+test('backup_then_restart aborts when the backup fails, restarts when it succeeds, then enforces the cooldown', async () => {
+  const staging = paper('S');
+  const h = await setup({ servers: { live0001: paper('L'), stag0001: staging } });
+  try {
+    staging.failNextBackup = true;
+    const failed = await h.call('backup_then_restart');
+    assert.equal(failed.isError, true);
+    assert.match(failed.text, /failed.*NOT restarted/s);
+    assert.deepEqual(staging.power, []);
+    assert.ok(h.audit().some((e) => e.tool === 'backup_then_restart' && e.outcome === 'failed'));
+
+    const ok = await h.call('backup_then_restart');
+    assert.equal(ok.isError, false, ok.text);
+    assert.deepEqual(staging.power, ['restart']);
+
+    const again = await h.call('backup_then_restart');
+    assert.match(again.text, /cooldown/);
+    assert.deepEqual(staging.power, ['restart']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('backup cap: refuses rather than deleting old backups', async () => {
+  const staging = paper('S');
+  staging.backupLimit = 1;
+  staging.backups.push({ uuid: 'old', name: 'old', is_successful: true, is_locked: true, checksum: null, bytes: 1, created_at: '', completed_at: 'x' });
+  const h = await setup({ servers: { live0001: paper('L'), stag0001: staging } });
+  try {
+    const r = await h.call('backup_then_restart');
+    assert.match(r.text, /Backup cap reached \(1\/1\)/);
+    assert.deepEqual(staging.power, []);
+    assert.equal(staging.backups.length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('install_addon: refuses platform or version mismatch, and live when staging exists', async () => {
+  const staging = paper('S');
+  const h = await setup({
+    servers: { live0001: paper('L'), stag0001: staging },
+    modrinth: {
+      'fabric-only': { title: 'Fabric Only', versions: [{ version: '1.0', loaders: ['fabric'], gameVersions: ['1.21.4'], fileName: 'fabric-only-1.0.jar', bytes: fixture('example-fabric-mod.jar') }] },
+      'old-plugin': { title: 'Old Plugin', versions: [{ version: '2.0', loaders: ['paper'], gameVersions: ['1.20.1'], fileName: 'old-2.0.jar', bytes: pluginJar('2.0') }] },
+    },
+  });
+  try {
+    const wrongLoader = await h.call('install_addon', { project: 'fabric-only' });
+    assert.equal(wrongLoader.isError, true);
+    assert.match(wrongLoader.text, /does not match this server.*paper\/spigot\/bukkit.*1\.21\.4/s);
+    const wrongMc = await h.call('install_addon', { project: 'old-plugin' });
+    assert.match(wrongMc.text, /does not match this server/);
+    const live = await h.call('install_addon', { project: 'old-plugin', server: 'live' });
+    assert.match(live.text, /STAGING only/);
+    assert.ok(![...staging.files.keys()].some((f) => f.includes('fabric-only') || f.includes('old-2.0')));
+  } finally {
+    await h.close();
+  }
+});
+
+test('install_addon: verified install replaces the old jar (moved to disabled/), bad hash is refused', async () => {
+  const staging = paper('S');
+  const h = await setup({
+    servers: { live0001: paper('L'), stag0001: staging },
+    modrinth: { exampleplugin: { title: 'ExamplePlugin', versions: [{ version: '1.3.0', loaders: ['paper', 'spigot'], gameVersions: ['1.21.3', '1.21.4'], fileName: 'ExamplePlugin-1.3.0.jar', bytes: pluginJar('1.3.0') }] } },
+    hangar: { tampered: { name: 'Tampered', versions: [{ version: '1.0', loaders: ['paper'], gameVersions: ['1.21.4'], fileName: 'Tampered.jar', bytes: pluginJar('9'), badHash: true }] } },
+  });
+  try {
+    const r = await h.call('install_addon', { project: 'exampleplugin' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /Replaces \(moved to plugins\/disabled\/\): plugins\/example-plugin\.jar \(1\.2\.3\)/);
+    assert.ok(staging.files.has('/plugins/ExamplePlugin-1.3.0.jar'));
+    assert.ok(staging.files.has('/plugins/disabled/example-plugin.jar'));
+    assert.ok(!staging.files.has('/plugins/example-plugin.jar'));
+
+    const bad = await h.call('install_addon', { project: 'tampered', source: 'hangar' });
+    assert.equal(bad.isError, true);
+    assert.match(bad.text, /sha256 .* does not match/);
+    assert.ok(!staging.files.has('/plugins/Tampered.jar'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('without staging: addon changes go to live only with confirm, after a successful backup', async () => {
+  const live = paper('L');
+  const h = await setup({ staging: false, servers: { live0001: live } });
+  try {
+    const names = (await h.client.listTools()).tools.map((t) => t.name);
+    assert.ok(!names.includes('promote_file') && !names.includes('diff_staging_vs_live'));
+
+    const preview = await h.call('remove_addon', { filename: 'example-plugin.jar' });
+    assert.match(preview.text, /PREVIEW ONLY[\s\S]*after a successful full backup/);
+    assert.ok(live.files.has('/plugins/example-plugin.jar'));
+
+    live.failNextBackup = true;
+    const failed = await h.call('remove_addon', { filename: 'example-plugin.jar', confirm: true });
+    assert.equal(failed.isError, true);
+    assert.ok(live.files.has('/plugins/example-plugin.jar'), 'nothing changes when the backup fails');
+
+    const done = await h.call('remove_addon', { filename: 'example-plugin.jar', confirm: true });
+    assert.equal(done.isError, false, done.text);
+    assert.ok(live.files.has('/plugins/disabled/example-plugin.jar'));
+    assert.equal(live.backups.filter((b) => b.is_successful).length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('promote_file: preview, then backup of live and copy', async () => {
+  const live = paper('L');
+  const staging = paper('S', { '/config/paper-global.yml': 'chunks: 16\n' });
+  const h = await setup({ servers: { live0001: live, stag0001: staging } });
+  try {
+    const p = await h.call('promote_file', { path: 'config/paper-global.yml' });
+    assert.match(p.text, /PREVIEW ONLY[\s\S]*-1: chunks: 8[\s\S]*\+1: chunks: 16/);
+    assert.equal(file(live, '/config/paper-global.yml'), 'chunks: 8\n');
+    const r = await h.call('promote_file', { path: 'config/paper-global.yml', confirm: true });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(file(live, '/config/paper-global.yml'), 'chunks: 16\n');
+    assert.equal(live.backups.length, 1);
+    assert.equal((await h.call('promote_file', { path: 'server.properties', confirm: true })).isError, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test('diff_staging_vs_live and diagnose_errors', async () => {
+  const live = paper('L');
+  const staging = paper('S', {
+    '/config/paper-global.yml': 'chunks: 16\n',
+    '/plugins/example-plugin.jar': pluginJar('1.3.0'),
+    '/logs/latest.log': '[12:00:01 ERROR]: Error occurred while enabling ExamplePlugin v1.3.0 (Is it up to date?)\njava.lang.IllegalStateException: bad config\n\tat com.example.exampleplugin.ExamplePlugin.onEnable(ExamplePlugin.java:42)\n',
+  });
+  const h = await setup({ servers: { live0001: live, stag0001: staging } });
+  try {
+    const d = JSON.parse((await h.call('diff_staging_vs_live')).text);
+    assert.deepEqual(d.plugins.version_differs, ['ExamplePlugin: staging 1.3.0, live 1.2.3']);
+    assert.ok(d.configs.changed['/config/paper-global.yml']);
+    const diag = JSON.parse((await h.call('diagnose_errors')).text);
+    assert.equal(diag.problems[0].suspect, 'ExamplePlugin');
+    assert.equal(diag.problems[0].kind, 'enable-failed');
+  } finally {
+    await h.close();
+  }
+});

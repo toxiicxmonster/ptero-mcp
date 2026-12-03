@@ -1,0 +1,57 @@
+# ptero-mcp: notes for Claude Code sessions
+
+A local stdio MCP server (TypeScript, Node ≥ 22.18) that lets Claude help maintain Minecraft servers on a
+Pterodactyl panel through the **Client API** (`ptlc_` keys only). Built for public use: never hardcode a
+panel URL, server ID, server name or platform. Runtime deps are only `@modelcontextprotocol/sdk` and `zod`.
+Do not add frameworks or other dependencies.
+
+## Layout
+- `src/config.ts`: env config, fails fast. `READ_ONLY` defaults to true. `STAGING_SERVER_ID` is optional.
+- `src/api.ts`: fetch wrapper: timeouts, retry on 429 (any method) and 5xx (GET only), secret redaction.
+- `src/panel.ts`: one method per panel endpoint (see `docs/pterodactyl-api.md`), backup-and-wait, console websocket.
+- `src/guards.ts`: **all guardrails**: path allowlists, protected paths, command blocklist, config-secret
+  redaction, write cap, power cooldown, audit log.
+- `src/tools.ts`: tool definitions. Every mutation goes through `mutate()`.
+- `src/platform.ts`, `src/addons.ts`, `src/zip.ts`, `src/diagnose.ts`, `src/marketplace.ts`: detection, jar
+  metadata, log analysis, and Modrinth/Hangar.
+- `scripts/probe.ts`: read-only API discovery. Re-run after panel upgrades.
+- `test/`: `node:test` suites against `test/mock-panel.ts` (mock panel, Wings upload, Modrinth, Hangar, CDN).
+
+## Commands
+- `npm run build`: compile to `dist/` (the server runs from `dist/src/index.js`)
+- `npm test`: all tests. **Tests must never reach a real panel or real marketplace.**
+- `npm run typecheck`
+- `npm run probe`: staging only; `npm run probe -- --live` only when no staging is configured (read-only).
+- Source runs directly with Node's type stripping, so use erasable TypeScript only (no enums, namespaces or
+  constructor parameter properties). Relative imports use `.ts` extensions.
+
+## Guardrails: do not weaken
+These are enforced in code and covered by tests. Changing one needs the user's explicit approval, plus a
+matching update to the tests and this file.
+1. **Protected paths are never read or written:** any top-level `world*` folder (`world`, `world_nether`,
+   `world.old`, ...), `server.properties`, `ops.json`, `whitelist.json`, `banned-*.json`. Paths are normalized
+   and `..` is refused outright.
+2. **Write allowlist** (`writablePath`): `config/`, `defaultconfigs/`, `datapacks/`, config files inside
+   `plugins/<name>/`, and the root files `bukkit.yml`, `spigot.yml`, `paper-global.yml`, `paper-world-defaults.yml`
+   and `purpur.yml`. Jars are never written by `write_file`.
+3. **Command blocklist** (`checkCommand`): `stop`, `restart`, `reload`/`rl`, `op`, `deop`, `ban`, `ban-ip`,
+   `whitelist off`, anything starting with `execute`, namespaced forms (`minecraft:stop`) and multi-line input.
+4. **Live needs `confirm: true`.** The first call without it returns a preview and changes nothing.
+5. **Addon installs and removals:** STAGING ONLY when a staging server is configured. Without staging they go
+   to live only with `confirm: true` and after a backup that succeeded. Jars are moved to `disabled/`,
+   never deleted.
+6. **Downloads come only from Modrinth or Hangar,** through their APIs. The download host must be on the CDN
+   allowlist, the marketplace-reported hash must match, and the loader and MC version must match
+   `detect_platform`.
+7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted.
+8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20).
+9. **Audit log:** append-only `audit.jsonl`. Every attempted, previewed, refused, completed and failed mutation
+   is recorded. File contents are logged as length + sha256 only; secrets are redacted.
+10. **Secrets never reach the model:** the API key and tokens are redacted from all output, and secret-looking
+    config values are replaced by `<redacted by ptero-mcp>`. `write_file` refuses content that contains that marker.
+11. **Write tools are registered only when `READ_ONLY=false`.** Destructive tool descriptions start with "DESTRUCTIVE".
+
+## Working rules
+- Never run anything against a live server during development. Use the mock panel; probe staging.
+- New mutations must go through `mutate()`; never call `Panel` write methods directly from a tool.
+- Keep it small and readable. The owner is a solo dev with limited time.

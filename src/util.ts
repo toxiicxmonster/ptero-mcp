@@ -36,8 +36,8 @@ export function lineDiff(a: string, b: string, maxLines = 40): string[] {
   let j = 0;
   while ((i < a2.length || j < b2.length) && out.length < maxLines) {
     if (i < a2.length && j < b2.length && a2[i] === b2[j]) { i++; j++; continue; }
-    if (j < b2.length && (i >= a2.length || dp[i]![j + 1]! >= dp[i + 1]![j]!)) out.push(`+${pre + j + 1}: ${b2[j++]}`);
-    else out.push(`-${pre + i + 1}: ${a2[i++]}`);
+    if (i < a2.length && (j >= b2.length || dp[i + 1]![j]! >= dp[i]![j + 1]!)) out.push(`-${pre + i + 1}: ${a2[i++]}`);
+    else out.push(`+${pre + j + 1}: ${b2[j++]}`);
   }
   if (i < a2.length || j < b2.length) out.push('… (diff truncated)');
   return out;
