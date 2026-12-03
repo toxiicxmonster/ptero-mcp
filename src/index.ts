@@ -20,7 +20,7 @@ try {
   cfg = loadConfig(mergedEnv(settings));
 } catch (err) {
   if (err instanceof ConfigError) {
-    process.stderr.write(`ptero-mcp config error: ${err.message}\nRun "npm run dashboard" for guided setup, or see README.md.\n`);
+    process.stderr.write(`ptero-mcp config error: ${err.message}\nSee README.md ("Setup") for the settings and the settings file.\n`);
     process.exit(1);
   }
   throw err;
