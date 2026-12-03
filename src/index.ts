@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// ptero-mcp: stdio MCP server entry point. stdout is the MCP channel; all logging goes to stderr.
+
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { PteroClient } from './api.ts';
+import { ConfigError, loadConfig } from './config.ts';
+import { AuditLog, SessionLimits } from './guards.ts';
+import { Marketplace } from './marketplace.ts';
+import { registerTools } from './tools.ts';
+
+const VERSION = '0.1.0';
+
+let cfg: ReturnType<typeof loadConfig>;
+try {
+  cfg = loadConfig();
+} catch (err) {
+  if (err instanceof ConfigError) {
+    process.stderr.write(`ptero-mcp config error: ${err.message}\n`);
+    process.exit(1);
+  }
+  throw err;
+}
+
+const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey });
+// Default audit log: <repo>/audit.jsonl (this file runs from <repo>/dist/src/index.js).
+const auditPath = cfg.auditLogPath ?? fileURLToPath(new URL('../../audit.jsonl', import.meta.url));
+const audit = new AuditLog(auditPath, api.redact);
+const limits = new SessionLimits(cfg.maxWritesPerSession);
+
+const server = new McpServer({ name: 'ptero-mcp', version: VERSION });
+const tools = registerTools(server, { cfg, api, market: new Marketplace(), audit, limits });
+
+await server.connect(new StdioServerTransport());
+process.stderr.write(
+  `ptero-mcp ${VERSION} ready: ${cfg.readOnly ? 'READ-ONLY' : 'MAINTENANCE (write tools enabled)'}, ` +
+    `staging ${cfg.servers.staging ? 'configured' : 'not configured'}, ${tools.length} tools, audit log ${auditPath}\n`,
+);

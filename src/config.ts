@@ -7,6 +7,8 @@ export interface Config {
   clientKey: string; // ptlc_...
   servers: { live: string; staging?: string }; // short server identifiers; staging is optional but recommended
   readOnly: boolean;
+  maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20
+  auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
 }
 
 export class ConfigError extends Error {}
@@ -60,10 +62,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError('READ_ONLY must be "true" or "false" (default true).');
   }
 
+  const maxWrites = Number(env.MAX_WRITES_PER_SESSION?.trim() || 20);
+  if (!Number.isInteger(maxWrites) || maxWrites < 1 || maxWrites > 500) {
+    throw new ConfigError('MAX_WRITES_PER_SESSION must be a whole number from 1 to 500 (default 20).');
+  }
+
   return {
     panelUrl: url.origin + url.pathname.replace(/\/+$/, ''),
     clientKey,
     servers: staging ? { live, staging } : { live },
     readOnly: ro !== 'false',
+    maxWritesPerSession: maxWrites,
+    auditLogPath: env.AUDIT_LOG?.trim() || undefined,
   };
 }

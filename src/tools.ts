@@ -1,0 +1,556 @@
+// MCP tool definitions. Read-only tools are always registered; write tools only when READ_ONLY=false.
+// Every mutation goes through mutate(), which enforces: validation before preview, confirm: true for live,
+// the per-session write cap, and the audit log. Do not call Panel write methods outside mutate().
+
+import { gunzipSync } from 'node:zlib';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import type { PteroClient } from './api.ts';
+import type { Config, ServerName } from './config.ts';
+import { readAddon, type AddonInfo } from './addons.ts';
+import { analyzeCrashReport, analyzeLog, type Problem } from './diagnose.ts';
+import {
+  addonJarPath, checkCommand, GuardError, readablePath, redactConfigSecrets, REDACTION_MARKER, writablePath,
+  type AuditLog, type SessionLimits,
+} from './guards.ts';
+import type { Marketplace } from './marketplace.ts';
+import { BackupError, Panel } from './panel.ts';
+import { addonDirFor, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
+import { formatBytes, formatDuration, lineDiff, mapLimit, maskIps } from './util.ts';
+
+export interface Deps {
+  cfg: Config;
+  api: PteroClient;
+  market: Marketplace;
+  audit: AuditLog;
+  limits: SessionLimits;
+  ping?: typeof realPing;
+  backup?: { timeoutMs?: number; pollMs?: number };
+  consoleCollectMs?: number;
+}
+
+interface Target { name: ServerName; id: string; panel: Panel }
+type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
+
+const MAX_READ_BYTES = 256 * 1024;
+const MAX_WRITE_CHARS = 512 * 1024;
+const MAX_LOG_BYTES = 8 * 1024 * 1024;
+const LOG_FILE = /^\/logs\/[A-Za-z0-9_.-]+\.log(\.gz)?$/;
+const SKIP_DIRS = /^(userdata|data|players|playerdata|logs|cache|backups?|lang|locales?|libs|libraries|storage|database|db|translations|web)$/i;
+const CONFIG_EXT = /\.(ya?ml|json5?|toml|properties|conf|cfg|hocon|snbt)$/i;
+
+export function registerTools(server: McpServer, deps: Deps): string[] {
+  const { cfg, api, market, audit, limits } = deps;
+  const pingFn = deps.ping ?? realPing;
+  const registered: string[] = [];
+  const hasStaging = cfg.servers.staging !== undefined;
+  const defaultServer: ServerName = hasStaging ? 'staging' : 'live';
+  const platformCache = new Map<string, PlatformInfo>();
+  const addonCache = new Map<string, AddonInfo>();
+
+  // ---- shared helpers ----------------------------------------------------------
+
+  const serverArg = z
+    .enum(['live', 'staging'])
+    .optional()
+    .describe(`Which server. Default: ${defaultServer}.${hasStaging ? '' : ' (No staging server is configured.)'}`);
+  const confirmArg = z.boolean().optional().describe('Required (true) to actually change the LIVE server. Without it you get a preview of exactly what would happen.');
+
+  function target(name: ServerName | undefined): Target {
+    const n = name ?? defaultServer;
+    const id = n === 'live' ? cfg.servers.live : cfg.servers.staging;
+    if (!id) throw new GuardError('No staging server is configured (STAGING_SERVER_ID). Use server: "live".');
+    return { name: n, id, panel: new Panel(api, id) };
+  }
+
+  const text = (t: string, isError = false): ToolResult => ({ content: [{ type: 'text', text: api.redact(t) }], ...(isError ? { isError } : {}) });
+  const json = (o: unknown) => text(JSON.stringify(o, null, 2));
+  const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+  function tool<S extends z.ZodRawShape>(
+    name: string,
+    meta: { title: string; description: string; destructive?: boolean },
+    shape: S,
+    handler: (args: z.infer<z.ZodObject<S>>) => Promise<ToolResult>,
+  ) {
+    server.registerTool(
+      name,
+      {
+        title: meta.title,
+        description: meta.description,
+        inputSchema: shape,
+        annotations: { readOnlyHint: !meta.destructive, destructiveHint: !!meta.destructive, openWorldHint: true },
+      },
+      (async (args: any) => {
+        try {
+          return await handler(args);
+        } catch (err) {
+          return text(`${err instanceof GuardError ? '' : 'Error: '}${errorText(err)}`, true);
+        }
+      }) as any,
+    );
+    registered.push(name);
+  }
+
+  async function platformOf(t: Target, refresh = false): Promise<PlatformInfo> {
+    const cached = platformCache.get(t.id);
+    if (cached && !refresh) return cached;
+    const info = await detectPlatform(t.panel, pingFn);
+    platformCache.set(t.id, info);
+    return info;
+  }
+
+  async function listAddons(t: Target): Promise<{ plugins?: AddonInfo[]; mods?: AddonInfo[] }> {
+    const out: { plugins?: AddonInfo[]; mods?: AddonInfo[] } = {};
+    for (const dir of ['plugins', 'mods'] as const) {
+      const entries = await t.panel.listDirIfExists(`/${dir}`);
+      if (entries.length === 0 && !(await dirExists(t, dir))) continue;
+      const jars = entries.filter((e) => e.is_file && /\.jar$/i.test(e.name));
+      out[dir] = await mapLimit(jars, 4, async (e) => {
+        const key = `${t.id}:/${dir}/${e.name}:${e.size}:${e.modified_at}`;
+        const hit = addonCache.get(key);
+        if (hit) return hit;
+        const info = readAddon(`${dir}/${e.name}`, await t.panel.readBytes(`/${dir}/${e.name}`));
+        addonCache.set(key, info);
+        return info;
+      });
+    }
+    return out;
+  }
+
+  async function dirExists(t: Target, dir: string) {
+    return (await t.panel.listDir('/')).some((e) => !e.is_file && e.name === dir);
+  }
+
+  async function readLog(t: Target, file?: string): Promise<{ path: string; text: string }> {
+    const path = file ? readablePath(file) : '/logs/latest.log';
+    if (!LOG_FILE.test(path)) throw new GuardError('Refused: log files must be logs/<name>.log or logs/<name>.log.gz.');
+    let bytes = await t.panel.readBytes(path);
+    if (path.endsWith('.gz')) bytes = gunzipSync(bytes, { maxOutputLength: MAX_LOG_BYTES * 4 });
+    if (bytes.length > MAX_LOG_BYTES) bytes = bytes.subarray(bytes.length - MAX_LOG_BYTES);
+    return { path, text: maskIps(new TextDecoder().decode(bytes)) };
+  }
+
+  /**
+   * The one path for every mutation:
+   * 1. audit "attempted"  2. validate (guards; refusals are audited)  3. live without confirm → preview only
+   * 4. session write cap  5. run  6. audit "completed" or "failed".
+   */
+  async function mutate(op: {
+    tool: string;
+    target: Target;
+    args: Record<string, unknown>;
+    confirm?: boolean;
+    validate: () => Promise<void> | void;
+    preview: () => Promise<string>;
+    run: () => Promise<string>;
+  }): Promise<ToolResult> {
+    const base = { tool: op.tool, server: op.target.name, serverId: op.target.id, args: op.args };
+    audit.write({ ...base, outcome: 'attempted' });
+    try {
+      await op.validate();
+      if (op.target.name === 'live' && op.confirm !== true) {
+        const p = await op.preview();
+        audit.write({ ...base, outcome: 'preview' });
+        return text(`PREVIEW ONLY. Nothing was changed on the LIVE server.\n\n${p}\n\nTo do this, call ${op.tool} again with the same arguments and confirm: true.`);
+      }
+      limits.useWrite();
+      const result = await op.run();
+      audit.write({ ...base, outcome: 'completed', detail: result.slice(0, 500) });
+      return text(`${result}\n\n(writes used this session: ${limits.writesUsed}/${limits.maxWrites})`);
+    } catch (err) {
+      const refused = err instanceof GuardError;
+      audit.write({ ...base, outcome: refused ? 'refused' : 'failed', detail: errorText(err) });
+      return text(`${refused ? '' : 'Failed: '}${errorText(err)}`, true);
+    }
+  }
+
+  /** Addon installs/removals: staging only when staging exists; otherwise live with confirm and a backup first. */
+  function addonTarget(name: ServerName | undefined): { t: Target; backupFirst: boolean } {
+    if (hasStaging) {
+      if (name === 'live') throw new GuardError('Refused: addons are installed/removed on STAGING only. Test there, then use promote_file to copy a jar to live.');
+      return { t: target('staging'), backupFirst: false };
+    }
+    return { t: target('live'), backupFirst: true };
+  }
+
+  const backupName = (why: string) => `ptero-mcp ${why} ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+
+  async function backupStep(t: Target, why: string): Promise<string> {
+    const b = await t.panel.backupAndWait(backupName(why), deps.backup);
+    return `Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).`;
+  }
+
+  async function disableJar(t: Target, dir: 'plugins' | 'mods', name: string): Promise<string> {
+    const disabled = await t.panel.listDirIfExists(`/${dir}/disabled`);
+    if (disabled.length === 0) await t.panel.createFolder(`/${dir}`, 'disabled').catch(() => undefined);
+    let dest = name;
+    if (disabled.some((e) => e.name === dest)) dest = name.replace(/\.jar$/i, `.${Date.now()}.jar`);
+    await t.panel.rename(`/${dir}`, name, `disabled/${dest}`);
+    return `${dir}/disabled/${dest}`;
+  }
+
+  // ---- read-only tools ---------------------------------------------------------
+
+  tool('server_status', { title: 'Server status', description: 'Read-only. Power state, CPU, RAM, disk, uptime and online player count of a server.' }, { server: serverArg }, async ({ server: s }) => {
+    const t = target(s);
+    const [details, res] = await Promise.all([t.panel.details(), t.panel.resources()]);
+    const pinged = details.allocation ? await pingFn(details.allocation.host, details.allocation.port).catch(() => undefined) : undefined;
+    return json({
+      server: t.name,
+      name: details.name,
+      state: res.state,
+      cpu_percent: res.cpu_absolute,
+      memory: `${formatBytes(res.memory_bytes ?? 0)}${details.limits?.memory ? ` of ${details.limits.memory} MB` : ''}`,
+      disk: formatBytes(res.disk_bytes ?? 0),
+      uptime: res.uptime ? formatDuration(res.uptime) : '0m',
+      players: pinged ? `${pinged.online ?? '?'} / ${pinged.max ?? '?'}` : 'unknown (server list ping failed)',
+      version_reported: pinged?.version,
+    });
+  });
+
+  tool('detect_platform', {
+    title: 'Detect platform',
+    description: 'Read-only. Identify vanilla / Paper / Purpur / Spigot / Fabric / Quilt / Forge / NeoForge and the Minecraft version, with the evidence used. Cached per server; pass refresh: true after changing the server jar.',
+  }, { server: serverArg, refresh: z.boolean().optional() }, async ({ server: s, refresh }) => {
+    const t = target(s);
+    return json({ server: t.name, ...(await platformOf(t, refresh)) });
+  });
+
+  tool('tail_logs', {
+    title: 'Tail logs',
+    description: 'Read-only. Last N lines of logs/latest.log (or another file in logs/, .gz supported). Player IPs are masked. latest.log rotates daily, so older events may be in logs/<date>-N.log.gz.',
+  }, { server: serverArg, lines: z.number().int().min(1).max(1000).optional().describe('Default 100'), file: z.string().optional().describe('e.g. logs/2026-12-01-1.log.gz') }, async ({ server: s, lines, file }) => {
+    const t = target(s);
+    const log = await readLog(t, file);
+    const all = log.text.replace(/\r?\n$/, '').split(/\r?\n/);
+    return text(`${log.path} (last ${Math.min(lines ?? 100, all.length)} of ${all.length} lines)\n\n${all.slice(-(lines ?? 100)).join('\n')}`);
+  });
+
+  tool('diagnose_errors', {
+    title: 'Diagnose errors',
+    description: 'Read-only. Scan a log for plugin/mod failures ("Error occurred while enabling", "Could not load", mod load failures) and exceptions, name the responsible addon, and summarize the newest crash report. Returns key stack frames only.',
+  }, { server: serverArg, file: z.string().optional().describe('Log file; default logs/latest.log') }, async ({ server: s, file }) => {
+    const t = target(s);
+    const log = await readLog(t, file);
+    // Attribute by package using cached addon metadata; fill the cache if the server is small enough.
+    const cached = [...addonCache.entries()].filter(([k]) => k.startsWith(`${t.id}:`)).map(([, v]) => v);
+    let addons = cached;
+    if (addons.length === 0) {
+      const counts = await Promise.all(['plugins', 'mods'].map((d) => t.panel.listDirIfExists(`/${d}`).then((l) => l.filter((e) => e.name.endsWith('.jar')).length)));
+      if (counts[0]! + counts[1]! <= 80) { const l = await listAddons(t); addons = [...(l.plugins ?? []), ...(l.mods ?? [])]; }
+    }
+    const problems: Problem[] = analyzeLog(log.text, addons).sort((a, b) => b.count - a.count).slice(0, 15);
+    let crash: (Problem & { file: string; modified?: string }) | undefined;
+    const reports = (await t.panel.listDirIfExists('/crash-reports')).filter((e) => e.is_file && e.name.endsWith('.txt'));
+    const newest = reports.sort((a, b) => String(b.modified_at).localeCompare(String(a.modified_at)))[0];
+    if (newest) crash = { file: `crash-reports/${newest.name}`, modified: newest.modified_at, ...analyzeCrashReport(maskIps(await t.panel.readText(`/crash-reports/${newest.name}`)), addons) };
+    return json({
+      server: t.name,
+      log: log.path,
+      problems: problems.length ? problems : 'No plugin/mod failures or exceptions found in this log.',
+      newest_crash_report: crash ?? 'none',
+      note: log.path.endsWith('latest.log') ? 'latest.log only covers the current day; pass file: "logs/<date>-N.log.gz" for earlier days.' : undefined,
+    });
+  });
+
+  tool('list_addons', {
+    title: 'List addons',
+    description: 'Read-only. Plugins (plugins/*.jar, from plugin.yml / paper-plugin.yml) and mods (mods/*.jar, from fabric.mod.json, quilt.mod.json, META-INF/mods.toml or neoforge.mods.toml) with name and version. The first call downloads each jar once; results are cached.',
+  }, { server: serverArg }, async ({ server: s }) => {
+    const t = target(s);
+    const l = await listAddons(t);
+    const fmt = (list?: AddonInfo[]) => list?.map((a) => ({ file: a.file, name: a.name, version: a.version, kind: a.kind, ...(a.error ? { error: a.error } : {}) })).sort((a, b) => a.name.localeCompare(b.name));
+    return json({ server: t.name, plugins: fmt(l.plugins) ?? 'no plugins/ folder', mods: fmt(l.mods) ?? 'no mods/ folder' });
+  });
+
+  tool('read_file', {
+    title: 'Read file',
+    description: `Read-only. Read a text file (max ${MAX_READ_BYTES / 1024} KB). Values of secret-looking keys (token, password, api-key ...) are replaced with "${REDACTION_MARKER}". Never reads world folders, server.properties, ops.json, whitelist.json or banned-*.json.`,
+  }, { server: serverArg, path: z.string().describe('Path relative to the server root, e.g. plugins/Essentials/config.yml') }, async ({ server: s, path }) => {
+    const t = target(s);
+    const p = readablePath(path);
+    const bytes = await t.panel.readBytes(p);
+    if (bytes.length > MAX_READ_BYTES) throw new GuardError(`Refused: ${p} is ${formatBytes(bytes.length)}; read_file is capped at ${MAX_READ_BYTES / 1024} KB. Use tail_logs for logs.`);
+    if (bytes.subarray(0, 8192).includes(0)) throw new GuardError(`Refused: ${p} looks binary; read_file only returns text.`);
+    return text(`${t.name}:${p}\n\n${redactConfigSecrets(new TextDecoder().decode(bytes))}`);
+  });
+
+  if (hasStaging) {
+    tool('diff_staging_vs_live', {
+      title: 'Diff staging vs live',
+      description: 'Read-only. Differences between staging and live: addons (plugins and mods, by id and version) and config files under config/, plugins/<name>/ and the root yml files. Secret values are redacted.',
+    }, {}, async () => {
+      const st = target('staging');
+      const lv = target('live');
+      const [sa, la] = await Promise.all([listAddons(st), listAddons(lv)]);
+      const addonDiff = (dir: 'plugins' | 'mods') => {
+        const a = new Map((sa[dir] ?? []).map((x) => [x.id, x]));
+        const b = new Map((la[dir] ?? []).map((x) => [x.id, x]));
+        return {
+          only_on_staging: [...a.values()].filter((x) => !b.has(x.id)).map((x) => `${x.name} ${x.version} (${x.file})`),
+          only_on_live: [...b.values()].filter((x) => !a.has(x.id)).map((x) => `${x.name} ${x.version} (${x.file})`),
+          version_differs: [...a.values()].filter((x) => b.has(x.id) && b.get(x.id)!.version !== x.version).map((x) => `${x.name}: staging ${x.version}, live ${b.get(x.id)!.version}`),
+        };
+      };
+      const [sf, lf] = await Promise.all([configFiles(st), configFiles(lv)]);
+      const both = [...sf].filter((f) => lf.has(f));
+      const changed: Record<string, string[]> = {};
+      await mapLimit(both, 6, async (f) => {
+        const [a, b] = await Promise.all([lv.panel.readText(f), st.panel.readText(f)]);
+        if (a !== b) changed[f] = lineDiff(redactConfigSecrets(a), redactConfigSecrets(b), 30);
+      });
+      return json({
+        legend: 'In config diffs, "-" lines are live and "+" lines are staging.',
+        plugins: sa.plugins || la.plugins ? addonDiff('plugins') : undefined,
+        mods: sa.mods || la.mods ? addonDiff('mods') : undefined,
+        configs: {
+          only_on_staging: [...sf].filter((f) => !lf.has(f)).sort(),
+          only_on_live: [...lf].filter((f) => !sf.has(f)).sort(),
+          changed: Object.fromEntries(Object.entries(changed).sort(([a], [b]) => a.localeCompare(b)).slice(0, 25)),
+          ...(Object.keys(changed).length > 25 ? { note: `${Object.keys(changed).length - 25} more changed files not shown` } : {}),
+        },
+      });
+    });
+  }
+
+  /** Config files on a server: root yml, config/**, plugins/<name>/** (config extensions, data folders skipped). */
+  async function configFiles(t: Target): Promise<Set<string>> {
+    const out = new Set<string>();
+    const root = await t.panel.listDir('/');
+    for (const e of root) if (e.is_file && /^(bukkit|spigot|paper-global|paper-world-defaults|purpur)\.yml$/.test(e.name)) out.add(`/${e.name}`);
+    const walk = async (dir: string, depth: number) => {
+      if (out.size > 400) return;
+      const entries = await t.panel.listDirIfExists(dir);
+      for (const e of entries) {
+        const p = `${dir}/${e.name}`;
+        if (e.is_file) { if (CONFIG_EXT.test(e.name)) out.add(p); }
+        else if (depth > 0 && !SKIP_DIRS.test(e.name) && e.name !== 'disabled') await walk(p, depth - 1);
+      }
+    };
+    const has = (n: string) => root.some((e) => !e.is_file && e.name === n);
+    if (has('config')) await walk('/config', 3);
+    if (has('plugins')) {
+      for (const e of await t.panel.listDir('/plugins')) if (!e.is_file && !SKIP_DIRS.test(e.name) && e.name !== 'disabled') await walk(`/plugins/${e.name}`, 2);
+    }
+    return out;
+  }
+
+  if (cfg.readOnly) return registered;
+
+  // ---- write tools (READ_ONLY=false) -----------------------------------------------
+
+  tool('send_command', {
+    title: 'Send console command',
+    description: 'DESTRUCTIVE (changes server state). Send one console command and return a few seconds of console output. Blocked: stop, restart, reload, op, deop, ban, ban-ip, whitelist off, and anything starting with "execute". Live needs confirm: true.',
+    destructive: true,
+  }, { server: serverArg, command: z.string(), confirm: confirmArg }, async ({ server: s, command, confirm }) => {
+    const t = target(s);
+    let cmd = '';
+    return mutate({
+      tool: 'send_command', target: t, args: { command }, confirm,
+      validate: () => { cmd = checkCommand(command); },
+      preview: async () => `Would send this command to the LIVE console:\n  ${cmd}`,
+      run: async () => {
+        let sent = false;
+        try {
+          const lines = await t.panel.console({ collectMs: deps.consoleCollectMs ?? 2500, action: async () => { await t.panel.sendCommand(cmd); sent = true; } });
+          return `Sent "${cmd}" to ${t.name}. Console output:\n${maskIps(lines.slice(-50).join('\n')) || '(none within 2.5s)'}`;
+        } catch (err) {
+          if (!sent) { await t.panel.sendCommand(cmd); return `Sent "${cmd}" to ${t.name} (console output unavailable: ${errorText(err)}).`; }
+          return `Sent "${cmd}" to ${t.name}; reading console output failed: ${errorText(err)}`;
+        }
+      },
+    });
+  });
+
+  tool('write_file', {
+    title: 'Write config file',
+    description: 'DESTRUCTIVE (overwrites a file). Write a text config file. Only config/, defaultconfigs/, datapacks/, config files in plugins/<name>/, bukkit.yml, spigot.yml, paper-global.yml, paper-world-defaults.yml, purpur.yml. Never jars, worlds, server.properties, ops/whitelist/ban lists. Live needs confirm: true; the preview shows a diff.',
+    destructive: true,
+  }, { server: serverArg, path: z.string(), content: z.string(), confirm: confirmArg }, async ({ server: s, path, content, confirm }) => {
+    const t = target(s);
+    let p = '';
+    return mutate({
+      tool: 'write_file', target: t, args: { path, content }, confirm,
+      validate: () => {
+        p = writablePath(path);
+        if (content.length > MAX_WRITE_CHARS) throw new GuardError(`Refused: content is larger than ${MAX_WRITE_CHARS / 1024} KB.`);
+        if (content.includes('\0')) throw new GuardError('Refused: content must be text.');
+        if (content.includes(REDACTION_MARKER)) throw new GuardError(`Refused: content contains "${REDACTION_MARKER}". Writing it would destroy a secret that read_file hid. Edit only the lines you need, keeping secret lines out of the file you write, or edit the secret by hand in the panel.`);
+      },
+      preview: async () => {
+        const current = await t.panel.readTextIfExists(p);
+        if (current === undefined) return `Would create ${p} on LIVE (${content.length} chars).`;
+        const d = lineDiff(redactConfigSecrets(current), redactConfigSecrets(content), 60);
+        return `Would overwrite ${p} on LIVE. Diff (- current, + new):\n${d.length ? d.join('\n') : '(no changes)'}`;
+      },
+      run: async () => {
+        await t.panel.writeText(p, content);
+        return `Wrote ${p} on ${t.name} (${content.length} chars). Most plugins/mods need a restart or their reload command to pick it up.`;
+      },
+    });
+  });
+
+  tool('install_addon', {
+    title: 'Install addon',
+    description: 'DESTRUCTIVE (adds/replaces a jar). Download a plugin or mod from Modrinth or Hangar ONLY (by project slug), checked against the detected platform and Minecraft version and verified against the marketplace file hash, then upload it to plugins/ or mods/. Older jars of the same addon are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
+    destructive: true,
+  }, {
+    project: z.string().describe('Modrinth or Hangar project slug, e.g. "luckperms"'),
+    version: z.string().optional().describe('Exact version number; default: newest compatible'),
+    source: z.enum(['modrinth', 'hangar']).optional().describe('Default: Modrinth, then Hangar'),
+    server: serverArg,
+    confirm: confirmArg,
+  }, async ({ project, version, source, server: s, confirm }) => {
+    const { t, backupFirst } = addonTarget(s);
+    let plan: { dir: 'plugins' | 'mods'; resolved: Awaited<ReturnType<Marketplace['resolve']>>; bytes: Uint8Array; info: AddonInfo; replaces: AddonInfo[]; same?: AddonInfo } | undefined;
+    const describe = () => {
+      const p = plan!;
+      return [
+        `${p.resolved.projectName} ${p.resolved.version} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${t.name}`,
+        `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`,
+        p.replaces.length ? `Replaces (moved to ${p.dir}/disabled/): ${p.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : 'Replaces: nothing',
+        p.resolved.requiredDependencies.length ? `Required dependencies (not installed automatically): ${p.resolved.requiredDependencies.join(', ')}` : '',
+        backupFirst ? 'A full backup is created first; nothing is changed if it fails.' : '',
+      ].filter(Boolean).join('\n');
+    };
+    return mutate({
+      tool: 'install_addon', target: t, args: { project, version, source }, confirm,
+      validate: async () => {
+        const pf = await platformOf(t);
+        const dir = addonDirFor(pf.platform);
+        if (!dir) throw new GuardError(`Refused: detected platform is "${pf.platform}", which has no plugins/ or mods/ folder to install into.`);
+        const resolved = await market.resolve(project, pf.platform, pf.mcVersion, { version, source });
+        const bytes = await market.download(resolved);
+        const info = readAddon(`${dir}/${resolved.fileName}`, bytes);
+        const existing = (await listAddons(t))[dir] ?? [];
+        const same = existing.find((a) => (a.id === info.id || a.file === `${dir}/${resolved.fileName}`) && a.version === info.version);
+        const replaces = existing.filter((a) => (a.id === info.id || a.file === `${dir}/${resolved.fileName}`) && a !== same);
+        plan = { dir, resolved, bytes, info, replaces, same };
+      },
+      preview: async () => (plan!.same ? `Already installed: ${plan!.same.file} (${plan!.same.version}). Nothing would change.` : `Would install:\n${describe()}`),
+      run: async () => {
+        const p = plan!;
+        if (p.same) return `Already installed: ${p.same.file} (${p.same.version}). Nothing changed.`;
+        const steps: string[] = [];
+        if (backupFirst) steps.push(await backupStep(t, 'before install'));
+        for (const r of p.replaces) if (r.file !== `${p.dir}/${p.resolved.fileName}`) steps.push(`Moved ${r.file} → ${await disableJar(t, p.dir, r.file.split('/')[1]!)}`);
+        await t.panel.upload(`/${p.dir}`, p.resolved.fileName, p.bytes);
+        steps.push(`Uploaded ${p.dir}/${p.resolved.fileName}`);
+        return `Installed on ${t.name}:\n${describe()}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
+      },
+    });
+  });
+
+  tool('remove_addon', {
+    title: 'Remove addon',
+    description: 'DESTRUCTIVE (disables a jar). Move a jar from plugins/ or mods/ into plugins/disabled/ or mods/disabled/ (never deleted). With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
+    destructive: true,
+  }, { filename: z.string().describe('e.g. "Essentials.jar" or "plugins/Essentials.jar"'), server: serverArg, confirm: confirmArg }, async ({ filename, server: s, confirm }) => {
+    const { t, backupFirst } = addonTarget(s);
+    let jar: ReturnType<typeof addonJarPath> | undefined;
+    return mutate({
+      tool: 'remove_addon', target: t, args: { filename }, confirm,
+      validate: async () => {
+        const candidates = filename.includes('/') || filename.includes('\\') ? [filename] : [`plugins/${filename}`, `mods/${filename}`];
+        for (const c of candidates) {
+          const j = addonJarPath(c);
+          if ((await t.panel.listDirIfExists(`/${j.dir}`)).some((e) => e.is_file && e.name === j.name)) { jar = j; break; }
+        }
+        if (!jar) throw new GuardError(`Refused: ${filename} was not found in plugins/ or mods/ on ${t.name}.`);
+      },
+      preview: async () => `Would move ${jar!.dir}/${jar!.name} to ${jar!.dir}/disabled/ on LIVE${backupFirst ? ', after a successful full backup' : ''}.`,
+      run: async () => {
+        const steps: string[] = [];
+        if (backupFirst) steps.push(await backupStep(t, 'before remove'));
+        steps.push(`Moved ${jar!.dir}/${jar!.name} → ${await disableJar(t, jar!.dir, jar!.name)}`);
+        return `${steps.join('\n')}\n\nRestart the server to unload it. To undo, move it back from disabled/.`;
+      },
+    });
+  });
+
+  tool('backup_then_restart', {
+    title: 'Backup then restart',
+    description: 'DESTRUCTIVE (restarts the server, kicks players). Create a backup, wait for it to finish successfully, then restart. Aborts without restarting if the backup fails, times out, or the backup cap is reached. 30s cooldown between power actions. Live needs confirm: true.',
+    destructive: true,
+  }, { server: serverArg, confirm: confirmArg }, async ({ server: s, confirm }) => {
+    const t = target(s);
+    return mutate({
+      tool: 'backup_then_restart', target: t, args: {}, confirm,
+      validate: () => limits.checkPower(),
+      preview: async () => {
+        const [d, b, r] = await Promise.all([t.panel.details(), t.panel.listBackups(), t.panel.resources()]);
+        return `Would create a backup of LIVE (${b.length}/${d.backupLimit ?? '?'} backups used, disk ${formatBytes(r.disk_bytes ?? 0)}), wait for it to succeed, then restart. Current state: ${r.state}.`;
+      },
+      run: async () => {
+        limits.checkPower();
+        let backup: string;
+        try {
+          backup = await backupStep(t, 'before restart');
+        } catch (err) {
+          if (err instanceof BackupError) throw new Error(`${err.message} Server was NOT restarted.`);
+          throw err;
+        }
+        limits.markPower();
+        await t.panel.power('restart');
+        return `${backup}\nRestart signal sent to ${t.name}.`;
+      },
+    });
+  });
+
+  if (hasStaging) {
+    tool('promote_file', {
+      title: 'Promote file to live',
+      description: 'DESTRUCTIVE (changes LIVE). Copy one file from staging to live: a config file (same allowlist as write_file) or an addon jar in plugins/ or mods/. A full live backup is taken first and must succeed. For jars, older live jars of the same addon are moved to disabled/. Always needs confirm: true; the first call is a preview.',
+      destructive: true,
+    }, { path: z.string(), confirm: confirmArg }, async ({ path, confirm }) => {
+      const st = target('staging');
+      const lv = target('live');
+      let plan: { p: string; jar?: ReturnType<typeof addonJarPath>; bytes: Uint8Array; current?: Uint8Array; replaces: AddonInfo[]; info?: AddonInfo } | undefined;
+      return mutate({
+        tool: 'promote_file', target: lv, args: { path }, confirm,
+        validate: async () => {
+          let jar: ReturnType<typeof addonJarPath> | undefined;
+          let p: string;
+          try { jar = addonJarPath(path); p = jar.path; } catch { p = writablePath(path); }
+          const bytes = await st.panel.readBytes(p).catch((err) => { throw err?.status === 404 ? new GuardError(`Refused: ${p} does not exist on staging.`) : err; });
+          const current = await lv.panel.readBytes(p).catch((err) => { if (err?.status === 404) return undefined; throw err; });
+          let replaces: AddonInfo[] = [];
+          let info: AddonInfo | undefined;
+          if (jar) {
+            info = readAddon(`${jar.dir}/${jar.name}`, bytes);
+            replaces = ((await listAddons(lv))[jar.dir] ?? []).filter((a) => a.id === info!.id && a.file !== `${jar!.dir}/${jar!.name}`);
+          } else if (bytes.subarray(0, 8192).includes(0)) {
+            throw new GuardError(`Refused: ${p} is not a text file.`);
+          }
+          plan = { p, jar, bytes, current, replaces, info };
+        },
+        preview: async () => {
+          const pl = plan!;
+          const head = `Would back up LIVE, then copy ${pl.p} from staging to live${pl.current ? ' (overwriting the live copy)' : ' (new file on live)'}.`;
+          if (pl.jar) {
+            return `${head}\nAddon: ${pl.info!.name} ${pl.info!.version}` + (pl.replaces.length ? `\nLive jars moved to disabled/: ${pl.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : '');
+          }
+          const dec = new TextDecoder();
+          const d = lineDiff(redactConfigSecrets(pl.current ? dec.decode(pl.current) : ''), redactConfigSecrets(dec.decode(pl.bytes)), 60);
+          return `${head}\nDiff (- live, + staging):\n${d.length ? d.join('\n') : '(identical)'}`;
+        },
+        run: async () => {
+          const pl = plan!;
+          const steps = [await backupStep(lv, 'before promote')];
+          if (pl.jar) {
+            for (const r of pl.replaces) steps.push(`Moved ${r.file} → ${await disableJar(lv, pl.jar.dir, r.file.split('/')[1]!)}`);
+            await lv.panel.upload(`/${pl.jar.dir}`, pl.jar.name, pl.bytes);
+          } else {
+            await lv.panel.writeText(pl.p, new TextDecoder().decode(pl.bytes));
+          }
+          steps.push(`Copied ${pl.p} staging → live (${formatBytes(pl.bytes.length)}).`);
+          return `${steps.join('\n')}\n\nRestart live (backup_then_restart) or reload the plugin to apply it.`;
+        },
+      });
+    });
+  }
+
+  return registered;
+}

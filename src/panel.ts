@@ -1,0 +1,241 @@
+// Per-server operations on the Pterodactyl Client API. Endpoints are documented in docs/pterodactyl-api.md.
+// This layer does no guarding of its own: callers (tools.ts) must check paths and commands first.
+
+import type { PteroClient } from './api.ts';
+
+export interface FileEntry {
+  name: string;
+  size: number;
+  is_file: boolean;
+  is_symlink?: boolean;
+  modified_at?: string;
+}
+
+export interface Backup {
+  uuid: string;
+  name: string;
+  is_successful: boolean;
+  is_locked: boolean;
+  checksum: string | null;
+  bytes: number;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ServerDetails {
+  name: string;
+  eggName?: string;
+  dockerImage?: string;
+  invocation?: string;
+  backupLimit?: number;
+  sftpHost?: string;
+  allocation?: { host: string; port: number };
+  limits?: Record<string, unknown>;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const unwrap = <T>(item: any): T => (item?.attributes ?? item) as T;
+
+export class Panel {
+  readonly api: PteroClient;
+  readonly id: string;
+
+  constructor(api: PteroClient, id: string) {
+    this.api = api;
+    this.id = id;
+  }
+
+  private get base() {
+    return `/servers/${encodeURIComponent(this.id)}`;
+  }
+
+  // ---- read ----
+
+  async details(): Promise<ServerDetails> {
+    const r = await this.api.get(this.base, { include: 'egg,allocations' });
+    const a = r.data?.attributes ?? {};
+    const allocs: any[] = (a.relationships?.allocations?.data ?? []).map(unwrap);
+    const def = allocs.find((x) => x.is_default) ?? allocs[0];
+    const sftpHost: string | undefined = a.sftp_details?.ip;
+    let allocation: ServerDetails['allocation'];
+    if (def) {
+      const ip = def.ip_alias || def.ip;
+      const host = !ip || ip === '0.0.0.0' || ip === '::' ? sftpHost : ip;
+      if (host) allocation = { host, port: Number(def.port) };
+    }
+    return {
+      name: a.name,
+      eggName: a.relationships?.egg?.attributes?.name,
+      dockerImage: a.docker_image,
+      invocation: a.invocation,
+      backupLimit: a.feature_limits?.backups,
+      sftpHost,
+      allocation,
+      limits: a.limits,
+    };
+  }
+
+  async resources(): Promise<{ state: string; memory_bytes: number; cpu_absolute: number; disk_bytes: number; uptime: number }> {
+    const r = await this.api.get(`${this.base}/resources`);
+    const a = r.data?.attributes ?? {};
+    return { state: a.current_state, ...(a.resources ?? {}) };
+  }
+
+  async startupVariables(): Promise<Record<string, string>> {
+    const r = await this.api.get(`${this.base}/startup`);
+    const out: Record<string, string> = {};
+    for (const v of (r.data?.data ?? []).map(unwrap) as any[]) out[v.env_variable] = String(v.server_value ?? v.default_value ?? '');
+    return out;
+  }
+
+  async listDir(dir: string): Promise<FileEntry[]> {
+    const r = await this.api.get(`${this.base}/files/list`, { directory: dir });
+    return (r.data?.data ?? []).map(unwrap);
+  }
+
+  /** List a directory, or [] if it does not exist. */
+  async listDirIfExists(dir: string): Promise<FileEntry[]> {
+    try {
+      return await this.listDir(dir);
+    } catch (err: any) {
+      if (err?.status === 404 || err?.status === 400) return [];
+      throw err;
+    }
+  }
+
+  async readBytes(path: string): Promise<Uint8Array> {
+    const r = await this.api.get<Uint8Array>(`${this.base}/files/contents`, { file: path }, 'bytes');
+    return r.data;
+  }
+
+  async readText(path: string): Promise<string> {
+    return new TextDecoder().decode(await this.readBytes(path));
+  }
+
+  /** Read a file, or undefined if it does not exist. */
+  async readTextIfExists(path: string): Promise<string | undefined> {
+    try {
+      return await this.readText(path);
+    } catch (err: any) {
+      if (err?.status === 404) return undefined;
+      throw err;
+    }
+  }
+
+  // ---- write ----
+
+  async writeText(path: string, content: string): Promise<void> {
+    await this.api.request('POST', `${this.base}/files/write`, { query: { file: path }, body: content, as: 'text' });
+  }
+
+  /** Upload binary files into a directory through the signed Wings upload URL. */
+  async upload(directory: string, fileName: string, bytes: Uint8Array): Promise<void> {
+    const r = await this.api.get(`${this.base}/files/upload`);
+    const url = new URL(r.data?.attributes?.url);
+    url.searchParams.set('directory', directory);
+    const form = new FormData();
+    form.append('files', new Blob([bytes as BlobPart]), fileName);
+    await this.api.signed('POST', url.toString(), { body: form, as: 'text' });
+  }
+
+  async createFolder(root: string, name: string): Promise<void> {
+    await this.api.request('POST', `${this.base}/files/create-folder`, { body: { root, name }, as: 'text' });
+  }
+
+  async rename(root: string, from: string, to: string): Promise<void> {
+    await this.api.request('PUT', `${this.base}/files/rename`, { body: { root, files: [{ from, to }] }, as: 'text' });
+  }
+
+  async sendCommand(command: string): Promise<void> {
+    await this.api.request('POST', `${this.base}/command`, { body: { command }, as: 'text' });
+  }
+
+  async power(signal: 'start' | 'stop' | 'restart' | 'kill'): Promise<void> {
+    await this.api.request('POST', `${this.base}/power`, { body: { signal }, as: 'text' });
+  }
+
+  // ---- backups ----
+
+  async listBackups(): Promise<Backup[]> {
+    const r = await this.api.get(`${this.base}/backups`, { per_page: '100' });
+    return (r.data?.data ?? []).map(unwrap);
+  }
+
+  async getBackup(uuid: string): Promise<Backup> {
+    const r = await this.api.get(`${this.base}/backups/${encodeURIComponent(uuid)}`);
+    return unwrap(r.data);
+  }
+
+  /**
+   * Create a backup and wait until it finishes. Throws if the cap is reached, the backup fails,
+   * or it does not finish within timeoutMs. Never deletes or rotates existing backups.
+   */
+  async backupAndWait(name: string, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<Backup> {
+    const timeoutMs = opts.timeoutMs ?? 30 * 60_000;
+    const pollMs = opts.pollMs ?? 5_000;
+    const [details, existing] = await Promise.all([this.details(), this.listBackups()]);
+    if (details.backupLimit !== undefined && existing.length >= details.backupLimit) {
+      throw new BackupError(
+        `Backup cap reached (${existing.length}/${details.backupLimit}). Delete or unlock an old backup in the panel first; ` +
+          'this tool never deletes backups.',
+      );
+    }
+    const created = unwrap<Backup>((await this.api.request('POST', `${this.base}/backups`, { body: { name } })).data);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const b = await this.getBackup(created.uuid);
+      if (b.completed_at) {
+        if (!b.is_successful) throw new BackupError(`Backup "${b.name}" (${b.uuid}) failed.`);
+        return b;
+      }
+      if (Date.now() > deadline) throw new BackupError(`Backup "${b.name}" did not finish within ${Math.round(timeoutMs / 60_000)} min.`);
+      await sleep(pollMs);
+    }
+  }
+
+  // ---- console (websocket) ----
+
+  /**
+   * Open the console websocket, run `action` once authenticated, and collect console output
+   * for `collectMs`. With replayLogs, Wings first replays recent console history.
+   */
+  async console(opts: { collectMs: number; replayLogs?: boolean; action?: () => Promise<void> }): Promise<string[]> {
+    const r = await this.api.get(`${this.base}/websocket`);
+    const { token, socket } = r.data?.data ?? {};
+    if (!token || !socket) throw new Error('Panel did not return websocket credentials.');
+    const lines: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(socket, { headers: { Origin: this.api.panelUrl } } as unknown as string[]);
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (err?: Error) => {
+        clearTimeout(timer);
+        try { ws.close(); } catch { /* ignore */ }
+        if (err) reject(err); else resolve();
+      };
+      const guard = setTimeout(() => finish(new Error('Console websocket did not authenticate within 10s.')), 10_000);
+      ws.addEventListener('open', () => ws.send(JSON.stringify({ event: 'auth', args: [token] })));
+      ws.addEventListener('error', () => finish(new Error('Console websocket error.')));
+      ws.addEventListener('message', (m) => {
+        let msg: { event?: string; args?: unknown[] };
+        try { msg = JSON.parse(String(m.data)); } catch { return; }
+        if (msg.event === 'auth success') {
+          clearTimeout(guard);
+          if (opts.replayLogs) ws.send(JSON.stringify({ event: 'send logs', args: [null] }));
+          (opts.action ? opts.action() : Promise.resolve()).then(
+            () => { timer = setTimeout(() => finish(), opts.collectMs); },
+            (err) => finish(err instanceof Error ? err : new Error(String(err))),
+          );
+        } else if (msg.event === 'console output') {
+          lines.push(stripAnsi(String(msg.args?.[0] ?? '')));
+        } else if (msg.event === 'jwt error' || msg.event === 'token expired') {
+          finish(new Error(`Console websocket: ${msg.event}`));
+        }
+      });
+    });
+    return lines;
+  }
+}
+
+export class BackupError extends Error {}
+
+export const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');

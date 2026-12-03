@@ -1,0 +1,154 @@
+// Resolve and download addons from Modrinth or Hangar ONLY. No arbitrary URLs: the download host must be
+// one of the marketplace CDNs, and the file hash the marketplace API reports must match.
+
+import { createHash } from 'node:crypto';
+import { GuardError, safeJarName } from './guards.ts';
+import { COMPATIBLE_LOADERS, type Platform } from './platform.ts';
+
+export interface MarketplaceOptions {
+  modrinthApi?: string;
+  hangarApi?: string;
+  allowedDownloadHosts?: string[];
+  timeoutMs?: number;
+  maxBytes?: number;
+}
+
+export interface ResolvedAddon {
+  source: 'modrinth' | 'hangar';
+  project: string;
+  projectName: string;
+  version: string;
+  fileName: string;
+  url: string;
+  size?: number;
+  hash: { algorithm: 'sha512' | 'sha1' | 'sha256'; value: string };
+  loaders: string[];
+  gameVersions: string[];
+  requiredDependencies: string[];
+}
+
+const DEFAULTS = {
+  modrinthApi: 'https://api.modrinth.com/v2',
+  hangarApi: 'https://hangar.papermc.io/api/v1',
+  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io'],
+};
+
+export class Marketplace {
+  private readonly modrinthApi: string;
+  private readonly hangarApi: string;
+  private readonly allowedHosts: Set<string>;
+  private readonly timeoutMs: number;
+  private readonly maxBytes: number;
+
+  constructor(opts: MarketplaceOptions = {}) {
+    this.modrinthApi = opts.modrinthApi ?? DEFAULTS.modrinthApi;
+    this.hangarApi = opts.hangarApi ?? DEFAULTS.hangarApi;
+    this.allowedHosts = new Set(opts.allowedDownloadHosts ?? DEFAULTS.allowedDownloadHosts);
+    this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.maxBytes = opts.maxBytes ?? 100 * 1024 * 1024;
+  }
+
+  /**
+   * Find the newest (or the requested) version of `project` that runs on this platform and MC version.
+   * Throws GuardError when the project exists but no version matches.
+   */
+  async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: 'modrinth' | 'hangar' } = {}): Promise<ResolvedAddon> {
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(project)) throw new GuardError('Project must be a Modrinth or Hangar slug (letters, digits, - _ .).');
+    const loaders = COMPATIBLE_LOADERS[platform];
+    if (loaders.length === 0) throw new GuardError(`Refused: the server platform is "${platform}", which cannot load plugins or mods.`);
+    if (!mcVersion) throw new GuardError('Refused: the Minecraft version could not be detected, so compatibility cannot be checked.');
+
+    const sources = opts.source ? [opts.source] : (['modrinth', 'hangar'] as const);
+    const notFound: string[] = [];
+    for (const source of sources) {
+      if (source === 'hangar' && !loaders.includes('paper')) {
+        if (opts.source === 'hangar') throw new GuardError(`Refused: Hangar only hosts Paper plugins; this server is ${platform}.`);
+        continue;
+      }
+      const r = source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version) : await this.resolveHangar(project, mcVersion, opts.version);
+      if (r) return r;
+      notFound.push(source);
+    }
+    throw new GuardError(`Project "${project}" was not found on ${notFound.join(' or ')}.`);
+  }
+
+  private async resolveModrinth(slug: string, loaders: string[], mc: string, wanted?: string): Promise<ResolvedAddon | undefined> {
+    const proj = await this.json(`${this.modrinthApi}/project/${encodeURIComponent(slug)}`);
+    if (!proj) return undefined;
+    const versions: any[] = (await this.json(`${this.modrinthApi}/project/${encodeURIComponent(slug)}/version`)) ?? [];
+    const pick = (v: any) => !wanted || v.version_number === wanted || v.id === wanted || v.name === wanted;
+    const candidates = versions.filter(pick);
+    if (candidates.length === 0) throw new GuardError(`Refused: ${slug} has no version "${wanted}" on Modrinth.`);
+    const ok = candidates.find((v) => (v.loaders ?? []).some((l: string) => loaders.includes(l)) && (v.game_versions ?? []).includes(mc));
+    if (!ok) {
+      const v = candidates[0];
+      throw new GuardError(
+        `Refused: ${slug} ${wanted ? `version ${wanted}` : '(no version)'} does not match this server ` +
+          `(needs loader ${loaders.join('/')} and Minecraft ${mc}; ${wanted ? 'that version supports' : 'latest supports'} ` +
+          `${(v?.loaders ?? []).join('/') || '?'} on ${(v?.game_versions ?? []).slice(-5).join(', ') || '?'}).`,
+      );
+    }
+    const file = (ok.files ?? []).find((f: any) => f.primary) ?? ok.files?.[0];
+    if (!file) throw new GuardError(`Refused: ${slug} ${ok.version_number} has no downloadable file.`);
+    const hash = file.hashes?.sha512 ? { algorithm: 'sha512' as const, value: file.hashes.sha512 } : file.hashes?.sha1 ? { algorithm: 'sha1' as const, value: file.hashes.sha1 } : undefined;
+    if (!hash) throw new GuardError(`Refused: Modrinth did not provide a hash for ${file.filename}.`);
+    return {
+      source: 'modrinth', project: slug, projectName: proj.title ?? slug, version: ok.version_number, fileName: safeJarName(file.filename),
+      url: file.url, size: file.size, hash, loaders: ok.loaders ?? [], gameVersions: ok.game_versions ?? [],
+      requiredDependencies: (ok.dependencies ?? []).filter((d: any) => d.dependency_type === 'required').map((d: any) => d.project_id ?? d.version_id).filter(Boolean),
+    };
+  }
+
+  private async resolveHangar(slug: string, mc: string, wanted?: string): Promise<ResolvedAddon | undefined> {
+    const proj = await this.json(`${this.hangarApi}/projects/${encodeURIComponent(slug)}`);
+    if (!proj) return undefined;
+    const list = await this.json(`${this.hangarApi}/projects/${encodeURIComponent(slug)}/versions?limit=25&platform=PAPER`);
+    const versions: any[] = list?.result ?? [];
+    const candidates = versions.filter((v) => !wanted || v.name === wanted);
+    if (candidates.length === 0) throw new GuardError(`Refused: ${slug} has no version "${wanted}" on Hangar.`);
+    const ok = candidates.find((v) => (v.platformDependencies?.PAPER ?? []).includes(mc));
+    if (!ok) {
+      throw new GuardError(
+        `Refused: ${slug} ${wanted ?? '(latest)'} does not support Minecraft ${mc} on Hangar ` +
+          `(supports ${(candidates[0]?.platformDependencies?.PAPER ?? []).slice(-5).join(', ') || '?'}).`,
+      );
+    }
+    const dl = ok.downloads?.PAPER;
+    if (!dl?.downloadUrl || dl.externalUrl) throw new GuardError(`Refused: ${slug} ${ok.name} is hosted externally; only Hangar-hosted files are installed.`);
+    if (!dl.fileInfo?.sha256Hash) throw new GuardError(`Refused: Hangar did not provide a hash for ${slug} ${ok.name}.`);
+    return {
+      source: 'hangar', project: slug, projectName: proj.name ?? slug, version: ok.name, fileName: safeJarName(dl.fileInfo.name),
+      url: dl.downloadUrl, size: dl.fileInfo.sizeBytes, hash: { algorithm: 'sha256', value: dl.fileInfo.sha256Hash },
+      loaders: ['paper'], gameVersions: ok.platformDependencies?.PAPER ?? [],
+      requiredDependencies: (ok.pluginDependencies?.PAPER ?? []).filter((d: any) => d.required).map((d: any) => d.name),
+    };
+  }
+
+  /** Download a resolved addon and verify host, size and hash. */
+  async download(addon: ResolvedAddon): Promise<Uint8Array> {
+    const url = new URL(addon.url);
+    if (!this.allowedHosts.has(url.host)) throw new GuardError(`Refused: download host ${url.host} is not a Modrinth/Hangar CDN.`);
+    if (addon.size !== undefined && addon.size > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
+    const res = await fetch(url, { signal: AbortSignal.timeout(this.timeoutMs * 4), redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc || !this.allowedHosts.has(new URL(loc, url).host)) throw new GuardError('Refused: download redirected off the marketplace CDN.');
+      return this.download({ ...addon, url: new URL(loc, url).toString() });
+    }
+    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
+    const actual = createHash(addon.hash.algorithm).update(bytes).digest('hex');
+    if (actual.toLowerCase() !== addon.hash.value.toLowerCase()) {
+      throw new GuardError(`Refused: ${addon.hash.algorithm} of the downloaded file does not match the hash ${addon.source} reports.`);
+    }
+    return bytes;
+  }
+
+  private async json(url: string): Promise<any> {
+    const res = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': 'ptero-mcp (github.com/toxiicxmonster/ptero-mcp)' }, signal: AbortSignal.timeout(this.timeoutMs) });
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw new Error(`${new URL(url).host} returned HTTP ${res.status}`);
+    return res.json();
+  }
+}
