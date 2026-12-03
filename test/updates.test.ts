@@ -15,6 +15,7 @@ import { KEY, mockServer, startMockPanel } from './mock-panel.ts';
 const BOOT_LOG = [
   '[11:59:58 INFO]: Starting minecraft server version 1.21.4',
   '[11:59:59 WARN]: *** Error, this build is outdated ***',
+  '[11:59:59 WARN]: *** You are running an outdated version of Minecraft, which is 2 releases and 6 builds behind!',
   '[11:59:59 WARN]: *** Please download a new build from https://papermc.io/downloads/paper ***',
   '[12:00:05 INFO]: [EssentialsX] A new version of EssentialsX is available: 2.21.0 (you have 2.20.1).',
   '[12:00:05 INFO]: [EssentialsX] Download: https://modrinth.com/plugin/essentialsx',

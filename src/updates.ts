@@ -68,7 +68,7 @@ export function scanUpdateNotices(text: string): UpdateNotice[] {
     if (!NOTICE.some((r) => r.test(b))) continue;
     if (NOT_A_NOTICE.test(b) && !/\bnot\b/i.test(b)) continue;
     let { source, rest } = prefixSource(b);
-    if (!source) source = /paper|purpur|folia|spigot|this build|server version|versions? behind/i.test(b) ? 'server software' : 'unknown';
+    if (!source) source = /paper|purpur|folia|spigot|this build|server version|(?:versions?|releases?|builds?) behind|version of minecraft/i.test(b) ? 'server software' : 'unknown';
     // Banners spread the link/version over the next few lines from the same source (only for named sources,
     // so unrelated unprefixed lines such as another plugin's ASCII-art banner are never merged in).
     const block = [rest];

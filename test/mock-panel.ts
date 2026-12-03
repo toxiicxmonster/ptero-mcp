@@ -36,6 +36,7 @@ export interface MarketVersion {
   fileName: string;
   bytes: Uint8Array;
   badHash?: boolean;
+  channel?: 'release' | 'beta' | 'alpha';
 }
 
 export interface MockOptions {
@@ -89,7 +90,7 @@ export async function startMockPanel(opts: MockOptions) {
       return send(res, 200, proj.versions.map((v, i) => {
         cdn.set(`${m![1]}/${v.fileName}`, v.bytes);
         return {
-          id: `v${i}`, version_number: v.version, name: v.version, loaders: v.loaders, game_versions: v.gameVersions, dependencies: [],
+          id: `v${i}`, version_number: v.version, name: v.version, version_type: v.channel ?? 'release', loaders: v.loaders, game_versions: v.gameVersions, dependencies: [],
           files: [{ primary: true, filename: v.fileName, url: `${base}/cdn/${m![1]}/${v.fileName}`, size: v.bytes.length,
             hashes: { sha512: v.badHash ? 'ab'.repeat(64) : createHash('sha512').update(v.bytes).digest('hex'), sha1: createHash('sha1').update(v.bytes).digest('hex') } }],
         };

@@ -39,7 +39,7 @@ export async function planInstall(
 
 export function describePlan(p: InstallPlan, serverName: string, backupFirst: boolean): string {
   return [
-    `${p.resolved.projectName} ${p.resolved.version} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${serverName}`,
+    `${p.resolved.projectName} ${p.resolved.version}${p.resolved.channel && p.resolved.channel !== 'release' ? ` (${p.resolved.channel.toUpperCase()}: no stable release supports this server)` : ''} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${serverName}`,
     `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`,
     p.replaces.length ? `Replaces (moved to ${p.dir}/disabled/): ${p.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : 'Replaces: nothing',
     p.resolved.requiredDependencies.length ? `Required dependencies (not installed automatically): ${p.resolved.requiredDependencies.join(', ')}` : '',

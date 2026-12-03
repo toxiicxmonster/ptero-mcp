@@ -158,7 +158,10 @@ test('install_addon: verified install replaces the old jar (moved to disabled/),
   const staging = paper('S');
   const h = await setup({
     servers: { live0001: paper('L'), stag0001: staging },
-    modrinth: { exampleplugin: { title: 'ExamplePlugin', versions: [{ version: '1.3.0', loaders: ['paper', 'spigot'], gameVersions: ['1.21.3', '1.21.4'], fileName: 'ExamplePlugin-1.3.0.jar', bytes: pluginJar('1.3.0') }] } },
+    modrinth: { exampleplugin: { title: 'ExamplePlugin', versions: [
+      { version: '1.4.0-SNAPSHOT', channel: 'beta', loaders: ['paper'], gameVersions: ['1.21.4'], fileName: 'ExamplePlugin-1.4.0-SNAPSHOT.jar', bytes: pluginJar('1.4.0-SNAPSHOT') },
+      { version: '1.3.0', loaders: ['paper', 'spigot'], gameVersions: ['1.21.3', '1.21.4'], fileName: 'ExamplePlugin-1.3.0.jar', bytes: pluginJar('1.3.0') },
+    ] } },
     hangar: { tampered: { name: 'Tampered', versions: [{ version: '1.0', loaders: ['paper'], gameVersions: ['1.21.4'], fileName: 'Tampered.jar', bytes: pluginJar('9'), badHash: true }] } },
   });
   try {

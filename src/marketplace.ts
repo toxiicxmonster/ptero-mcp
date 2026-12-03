@@ -18,6 +18,7 @@ export interface ResolvedAddon {
   project: string;
   projectName: string;
   version: string;
+  channel?: 'release' | 'beta' | 'alpha';
   fileName: string;
   url: string;
   size?: number;
@@ -75,12 +76,17 @@ export class Marketplace {
   private async resolveModrinth(slug: string, loaders: string[], mc: string, wanted?: string): Promise<ResolvedAddon | undefined> {
     const proj = await this.json(`${this.modrinthApi}/project/${encodeURIComponent(slug)}`);
     if (!proj) return undefined;
-    const versions: any[] = (await this.json(`${this.modrinthApi}/project/${encodeURIComponent(slug)}/version`)) ?? [];
+    // Ask Modrinth to filter (popular projects have thousands of versions); compatibility is re-checked below anyway.
+    const base = `${this.modrinthApi}/project/${encodeURIComponent(slug)}/version?include_changelog=false`;
+    const filtered: any[] = (await this.json(`${base}&loaders=${encodeURIComponent(JSON.stringify(loaders))}&game_versions=${encodeURIComponent(JSON.stringify([mc]))}`)) ?? [];
     const pick = (v: any) => !wanted || v.version_number === wanted || v.id === wanted || v.name === wanted;
-    const candidates = versions.filter(pick);
-    if (candidates.length === 0) throw new GuardError(`Refused: ${slug} has no version "${wanted}" on Modrinth.`);
-    const ok = candidates.find((v) => (v.loaders ?? []).some((l: string) => loaders.includes(l)) && (v.game_versions ?? []).includes(mc));
+    const compatible = filtered.filter(pick).filter((v) => (v.loaders ?? []).some((l: string) => loaders.includes(l)) && (v.game_versions ?? []).includes(mc));
+    // Prefer stable releases; take a beta/alpha only when it was asked for by version or nothing stable fits.
+    const ok = compatible.find((v) => !v.version_type || v.version_type === 'release') ?? compatible[0];
     if (!ok) {
+      // Only now fetch the unfiltered list, to explain the refusal.
+      const candidates = ((await this.json(base)) ?? []).filter(pick);
+      if (candidates.length === 0) throw new GuardError(`Refused: ${slug} has no version "${wanted}" on Modrinth.`);
       const v = candidates[0];
       throw new GuardError(
         `Refused: ${slug} ${wanted ? `version ${wanted}` : '(no version)'} does not match this server ` +
@@ -93,7 +99,7 @@ export class Marketplace {
     const hash = file.hashes?.sha512 ? { algorithm: 'sha512' as const, value: file.hashes.sha512 } : file.hashes?.sha1 ? { algorithm: 'sha1' as const, value: file.hashes.sha1 } : undefined;
     if (!hash) throw new GuardError(`Refused: Modrinth did not provide a hash for ${file.filename}.`);
     return {
-      source: 'modrinth', project: slug, projectName: proj.title ?? slug, version: ok.version_number, fileName: safeJarName(file.filename),
+      source: 'modrinth', project: slug, projectName: proj.title ?? slug, version: ok.version_number, channel: ok.version_type ?? 'release', fileName: safeJarName(file.filename),
       url: file.url, size: file.size, hash, loaders: ok.loaders ?? [], gameVersions: ok.game_versions ?? [],
       requiredDependencies: (ok.dependencies ?? []).filter((d: any) => d.dependency_type === 'required').map((d: any) => d.project_id ?? d.version_id).filter(Boolean),
     };
