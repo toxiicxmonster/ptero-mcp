@@ -1,0 +1,33 @@
+{
+  "name": "ptero-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP server that lets Claude Code help maintain Minecraft servers (vanilla, Paper, Purpur, Fabric, Forge, NeoForge, Quilt) on any Pterodactyl panel, with guardrails",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/src/index.js",
+    "probe": "node --env-file-if-exists=.env scripts/probe.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "license": "MIT",
+  "author": "toxiicxmonster",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "pterodactyl",
+    "minecraft",
+    "claude"
+  ]
+}

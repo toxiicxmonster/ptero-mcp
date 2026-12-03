@@ -1,0 +1,63 @@
+// Configuration from environment variables. Fails fast with a clear message.
+
+export type ServerName = 'live' | 'staging';
+
+export interface Config {
+  panelUrl: string; // e.g. https://panel.example.com (no trailing slash)
+  clientKey: string; // ptlc_...
+  servers: Record<ServerName, string>; // short server identifiers
+  readOnly: boolean;
+}
+
+export class ConfigError extends Error {}
+
+const REQUIRED = ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID', 'STAGING_SERVER_ID'] as const;
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const missing = REQUIRED.filter((k) => !env[k]?.trim());
+  if (missing.length > 0) {
+    throw new ConfigError(`Missing required environment variable(s): ${missing.join(', ')}. See .env.example.`);
+  }
+  const get = (k: (typeof REQUIRED)[number]) => env[k]!.trim();
+
+  let url: URL;
+  try {
+    url = new URL(get('PTERO_URL'));
+  } catch {
+    throw new ConfigError('PTERO_URL is not a valid URL.');
+  }
+  const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const allowHttp = isLocal || env.ALLOW_INSECURE_HTTP?.trim().toLowerCase() === 'true';
+  if (url.protocol !== 'https:' && !(allowHttp && url.protocol === 'http:')) {
+    throw new ConfigError(
+      'PTERO_URL must use https://. For a panel on a private network without TLS, set ALLOW_INSECURE_HTTP=true ' +
+        '(the API key is then sent unencrypted).',
+    );
+  }
+
+  const clientKey = get('PTERO_CLIENT_KEY');
+  if (!clientKey.startsWith('ptlc_')) {
+    throw new ConfigError('PTERO_CLIENT_KEY must be a Client API key (starts with "ptlc_"). Application keys (ptla_) are not supported.');
+  }
+
+  const live = get('LIVE_SERVER_ID');
+  const staging = get('STAGING_SERVER_ID');
+  if (live === staging) {
+    throw new ConfigError('LIVE_SERVER_ID and STAGING_SERVER_ID must be different servers.');
+  }
+  for (const [name, id] of [['LIVE_SERVER_ID', live], ['STAGING_SERVER_ID', staging]] as const) {
+    if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new ConfigError(`${name} contains unexpected characters.`);
+  }
+
+  const ro = (env.READ_ONLY ?? 'true').trim().toLowerCase();
+  if (ro !== 'true' && ro !== 'false') {
+    throw new ConfigError('READ_ONLY must be "true" or "false" (default true).');
+  }
+
+  return {
+    panelUrl: url.origin + url.pathname.replace(/\/+$/, ''),
+    clientKey,
+    servers: { live, staging },
+    readOnly: ro !== 'false',
+  };
+}
