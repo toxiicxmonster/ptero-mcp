@@ -8,6 +8,7 @@ export interface Config {
   servers: { live: string; staging?: string }; // short server identifiers; staging is optional but recommended
   readOnly: boolean;
   maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20
+  allowReadServerProperties: boolean; // ALLOW_READ_SERVER_PROPERTIES, default false (read-only, secrets redacted)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
 }
 
@@ -73,6 +74,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     servers: staging ? { live, staging } : { live },
     readOnly: ro !== 'false',
     maxWritesPerSession: maxWrites,
+    allowReadServerProperties: env.ALLOW_READ_SERVER_PROPERTIES?.trim().toLowerCase() === 'true',
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
   };
 }

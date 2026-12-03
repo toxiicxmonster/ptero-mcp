@@ -12,7 +12,7 @@ const paper = (name: string, extra: Record<string, string | Uint8Array> = {}) =>
   '/plugins/example-plugin.jar': fixture('example-plugin.jar'),
   '/plugins/ExamplePlugin/config.yml': 'greeting: hello\nbot-token: "s3cr3t-value"\n',
   '/logs/latest.log': '[12:00:00 INFO]: player joined from /203.0.113.7:51234\n',
-  '/server.properties': 'rcon.password=x', '/world/level.dat': 'x',
+  '/world/level.dat': 'x',
   ...extra,
 });
 const file = (s: MockServer, p: string) => (s.files.has(p) ? td.decode(s.files.get(p)) : undefined);
@@ -90,6 +90,30 @@ test('guards through the tools: protected paths, blocklist, redaction, write cap
     assert.ok(h.audit().some((e) => e.outcome === 'refused' && /write cap/.test(e.detail ?? '')));
   } finally {
     await h.close();
+  }
+});
+
+test('server.properties: readable only with the owner setting, secrets redacted, never writable', async () => {
+  const props = 'motd=Hello\nenable-query=true\nquery.port=25585\nrcon.password=hunter2\nmanagement-server-secret=abc123\n';
+  const mk = () => paper('S', { '/server.properties': props });
+  const off = await setup({ servers: { live0001: paper('L'), stag0001: mk() } });
+  try {
+    const r = await off.call('read_file', { path: 'server.properties' });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /ALLOW_READ_SERVER_PROPERTIES/);
+  } finally {
+    await off.close();
+  }
+  const on = await setup({ allowServerProperties: true, servers: { live0001: paper('L'), stag0001: mk() } });
+  try {
+    const r = await on.call('read_file', { path: 'server.properties' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /query\.port=25585/);
+    assert.ok(!r.text.includes('hunter2') && !r.text.includes('abc123'), r.text);
+    for (const p of ['ops.json', 'whitelist.json', 'world/level.dat', 'plugins/x/server.properties']) assert.equal((await on.call('read_file', { path: p })).isError, true, p);
+    assert.equal((await on.call('write_file', { path: 'server.properties', content: 'motd=x\n' })).isError, true);
+  } finally {
+    await on.close();
   }
 });
 

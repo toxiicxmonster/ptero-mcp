@@ -38,10 +38,21 @@ export function assertNotProtected(path: string): void {
   }
 }
 
-/** Normalize and check a path for reading. */
-export function readablePath(input: string): string {
+/**
+ * Normalize and check a path for reading. `allowServerProperties` (the owner's ALLOW_READ_SERVER_PROPERTIES
+ * setting, never a tool argument) unlocks reading the root server.properties only; callers must redact secrets.
+ */
+export function readablePath(input: string, opts: { allowServerProperties?: boolean } = {}): string {
   const p = normalizePath(input);
-  assertNotProtected(p);
+  if (opts.allowServerProperties && p.toLowerCase() === '/server.properties') return p;
+  try {
+    assertNotProtected(p);
+  } catch (err) {
+    if (p.toLowerCase() === '/server.properties') {
+      throw new GuardError('Refused: server.properties can only be read when the server owner sets ALLOW_READ_SERVER_PROPERTIES=true (secrets are still redacted). It is never written.');
+    }
+    throw err;
+  }
   return p;
 }
 

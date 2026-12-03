@@ -16,7 +16,7 @@ import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
@@ -26,6 +26,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     ...(opts.staging === false ? {} : { STAGING_SERVER_ID: 'stag0001' }),
     READ_ONLY: opts.readOnly ? 'true' : 'false',
     MAX_WRITES_PER_SESSION: String(opts.maxWrites ?? 20),
+    ...(opts.allowServerProperties ? { ALLOW_READ_SERVER_PROPERTIES: 'true' } : {}),
   });
   const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 0, log: () => {} });
   const market = new Marketplace({ modrinthApi: `${mock.url}/modrinth/v2`, hangarApi: `${mock.url}/hangar/api/v1`, allowedDownloadHosts: [mock.host] });

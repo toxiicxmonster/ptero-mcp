@@ -289,10 +289,10 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('read_file', {
     title: 'Read file',
-    description: `Read-only. Read a text file (max ${MAX_READ_BYTES / 1024} KB). Values of secret-looking keys (token, password, api-key ...) are replaced with "${REDACTION_MARKER}". Never reads world folders, server.properties, ops.json, whitelist.json or banned-*.json.`,
+    description: `Read-only. Read a text file (max ${MAX_READ_BYTES / 1024} KB). Values of secret-looking keys (token, password, api-key ...) are replaced with "${REDACTION_MARKER}". Never reads world folders, ops.json, whitelist.json or banned-*.json. server.properties only if the owner set ALLOW_READ_SERVER_PROPERTIES=true${cfg.allowReadServerProperties ? ' (enabled)' : ' (currently disabled)'}.`,
   }, { server: serverArg, path: z.string().describe('Path relative to the server root, e.g. plugins/Essentials/config.yml') }, async ({ server: s, path }) => {
     const t = target(s);
-    const p = readablePath(path);
+    const p = readablePath(path, { allowServerProperties: cfg.allowReadServerProperties });
     const bytes = await t.panel.readBytes(p);
     if (bytes.length > MAX_READ_BYTES) throw new GuardError(`Refused: ${p} is ${formatBytes(bytes.length)}; read_file is capped at ${MAX_READ_BYTES / 1024} KB. Use tail_logs for logs.`);
     if (bytes.subarray(0, 8192).includes(0)) throw new GuardError(`Refused: ${p} looks binary; read_file only returns text.`);

@@ -39,7 +39,10 @@ These are enforced in code and covered by tests. Changing one needs the user's e
 matching update to the tests and this file.
 1. **Protected paths are never read or written:** any top-level `world*` folder (`world`, `world_nether`,
    `world.old`, ...), `server.properties`, `ops.json`, `whitelist.json`, `banned-*.json`. Paths are normalized
-   and `..` is refused outright.
+   and `..` is refused outright. The one exception, approved by the owner on 2026-12-03: `read_file` may
+   **read** the root `server.properties` when the owner sets `ALLOW_READ_SERVER_PROPERTIES=true` (or
+   `allowReadServerProperties` in the settings file). That setting is never a tool argument, secrets in the file
+   are redacted, and the file is never written.
 2. **Write allowlist** (`writablePath`): `config/`, `defaultconfigs/`, `datapacks/`, config files inside
    `plugins/<name>/`, and the root files `bukkit.yml`, `spigot.yml`, `paper-global.yml`, `paper-world-defaults.yml`
    and `purpur.yml`. Jars are never written by `write_file`.
