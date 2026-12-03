@@ -25,6 +25,7 @@ export const SettingsSchema = z.object({
   maxWritesPerSession: z.number().int().min(1).max(500).optional(),
   allowInsecureHttp: z.boolean().optional(),
   allowReadServerProperties: z.boolean().optional().describe('Let read_file read server.properties (secrets redacted; never written)'),
+  allowEditServerProperties: z.boolean().optional().describe('Let set_server_property change motd, max-players and other safe keys'),
   updates: z
     .object({
       checkIntervalHours: z.number().min(0).max(168).optional().describe('0 = only on demand'),
@@ -75,6 +76,7 @@ export function mergedEnv(s: Settings, env: NodeJS.ProcessEnv = process.env): No
     READ_ONLY: s.readOnly === undefined ? undefined : String(s.readOnly),
     MAX_WRITES_PER_SESSION: s.maxWritesPerSession === undefined ? undefined : String(s.maxWritesPerSession),
     ALLOW_INSECURE_HTTP: s.allowInsecureHttp === undefined ? undefined : String(s.allowInsecureHttp),
+    ALLOW_EDIT_SERVER_PROPERTIES: s.allowEditServerProperties === undefined ? undefined : String(s.allowEditServerProperties),
     ALLOW_READ_SERVER_PROPERTIES: s.allowReadServerProperties === undefined ? undefined : String(s.allowReadServerProperties),
   };
   const out: NodeJS.ProcessEnv = {};

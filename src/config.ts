@@ -9,6 +9,7 @@ export interface Config {
   readOnly: boolean;
   maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20
   allowReadServerProperties: boolean; // ALLOW_READ_SERVER_PROPERTIES, default false (read-only, secrets redacted)
+  allowEditServerProperties: boolean; // ALLOW_EDIT_SERVER_PROPERTIES, default false (set_server_property; implies read)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
 }
 
@@ -74,7 +75,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     servers: staging ? { live, staging } : { live },
     readOnly: ro !== 'false',
     maxWritesPerSession: maxWrites,
-    allowReadServerProperties: env.ALLOW_READ_SERVER_PROPERTIES?.trim().toLowerCase() === 'true',
+    allowEditServerProperties: env.ALLOW_EDIT_SERVER_PROPERTIES?.trim().toLowerCase() === 'true',
+    allowReadServerProperties: ['ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES'].some((k) => env[k]?.trim().toLowerCase() === 'true'),
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
   };
 }

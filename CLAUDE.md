@@ -42,7 +42,10 @@ matching update to the tests and this file.
    and `..` is refused outright. The one exception, approved by the owner on 2026-12-03: `read_file` may
    **read** the root `server.properties` when the owner sets `ALLOW_READ_SERVER_PROPERTIES=true` (or
    `allowReadServerProperties` in the settings file). That setting is never a tool argument, secrets in the file
-   are redacted, and the file is never written.
+   are redacted, and the file is never written by `write_file`. Also approved that day: `set_server_property`
+   may change **one allowlisted key** (`EDITABLE_PROPERTIES` in `src/tools.ts`: motd, max-players, difficulty,
+   gamemode, pvp, view/simulation distance and similar; never ports, RCON, query, whitelist or online-mode) when
+   the owner sets `ALLOW_EDIT_SERVER_PROPERTIES=true`. It goes through `mutate()` like every write.
 2. **Write allowlist** (`writablePath`): `config/`, `defaultconfigs/`, `datapacks/`, config files inside
    `plugins/<name>/`, and the root files `bukkit.yml`, `spigot.yml`, `paper-global.yml`, `paper-world-defaults.yml`
    and `purpur.yml`. Jars are never written by `write_file`.

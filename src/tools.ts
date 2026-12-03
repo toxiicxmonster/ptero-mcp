@@ -22,6 +22,23 @@ import type { Override } from './settings.ts';
 import { classifyNotices, findBootLog, hashOnlyEntries, scanUpdateNotices, type UpdateEntry } from './updates.ts';
 import { formatBytes, formatDuration, lineDiff, mapLimit, maskIps } from './util.ts';
 
+/** server.properties keys set_server_property may change, with a validator each. Nothing security-related. */
+const int = (lo: number, hi: number) => (v: string) => /^\d+$/.test(v) && +v >= lo && +v <= hi;
+const bool = (v: string) => v === 'true' || v === 'false';
+const EDITABLE_PROPERTIES: Record<string, (v: string) => boolean> = {
+  motd: (v) => v.length <= 512,
+  'max-players': int(1, 1000),
+  difficulty: (v) => ['peaceful', 'easy', 'normal', 'hard'].includes(v),
+  gamemode: (v) => ['survival', 'creative', 'adventure', 'spectator'].includes(v),
+  'force-gamemode': bool,
+  pvp: bool,
+  'allow-flight': bool,
+  'view-distance': int(3, 32),
+  'simulation-distance': int(3, 32),
+  'spawn-protection': int(0, 1000),
+  'player-idle-timeout': int(0, 1440),
+};
+
 export interface Deps {
   cfg: Config;
   api: PteroClient;
@@ -445,6 +462,36 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       run: async () => {
         await t.panel.writeText(p, content);
         return `Wrote ${p} on ${t.name} (${content.length} chars). Most plugins/mods need a restart or their reload command to pick it up.`;
+      },
+    });
+  });
+
+  tool('set_server_property', {
+    title: 'Set server.properties value',
+    description: `DESTRUCTIVE (edits server.properties). Change one value in the root server.properties: only ${Object.keys(EDITABLE_PROPERTIES).join(', ')}. Ports, RCON, query, whitelist, online-mode and everything else are never changed. Requires the owner setting ALLOW_EDIT_SERVER_PROPERTIES=true${cfg.allowEditServerProperties ? ' (enabled)' : ' (currently disabled)'}. Live needs confirm: true. Takes effect after a restart. In motd, "\\n" starts the second line and § codes set colours.`,
+    destructive: true,
+  }, { server: serverArg, key: z.string(), value: z.string().max(512), confirm: confirmArg }, async ({ server: s, key, value, confirm }) => {
+    const t = target(s);
+    let updated = '';
+    let before: string | undefined;
+    return mutate({
+      tool: 'set_server_property', target: t, args: { key, value }, confirm,
+      validate: async () => {
+        if (!cfg.allowEditServerProperties) throw new GuardError('Refused: editing server.properties needs the owner setting ALLOW_EDIT_SERVER_PROPERTIES=true.');
+        const check = EDITABLE_PROPERTIES[key];
+        if (!check) throw new GuardError(`Refused: ${key} is not editable. Editable keys: ${Object.keys(EDITABLE_PROPERTIES).join(', ')}.`);
+        if (/[\r\n\0]/.test(value)) throw new GuardError('Refused: the value must be one line (use the two characters \\n for a second MOTD line).');
+        if (!check(value)) throw new GuardError(`Refused: "${value}" is not a valid value for ${key}.`);
+        const current = await t.panel.readText('/server.properties');
+        const line = new RegExp(`^${key.replace(/[.-]/g, '\\$&')}=(.*)$`, 'm');
+        const m = line.exec(current);
+        before = m?.[1];
+        updated = m ? current.replace(line, () => `${key}=${value}`) : `${current.replace(/\n?$/, '\n')}${key}=${value}\n`;
+      },
+      preview: async () => `Would set ${key} in server.properties on LIVE:\n- ${key}=${before ?? '(not set)'}\n+ ${key}=${value}\nTakes effect after a restart.`,
+      run: async () => {
+        await t.panel.writeText('/server.properties', updated);
+        return `Set ${key} on ${t.name} (was: ${before ?? 'not set'}). Restart the server to apply it.`;
       },
     });
   });

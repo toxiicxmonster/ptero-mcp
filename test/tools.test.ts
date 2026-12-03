@@ -295,3 +295,37 @@ test('GeyserMC source: only Geyser/Floodgate, MC version checked via Hangar, has
     await h.close();
   }
 });
+
+test('set_server_property: owner setting, allowlisted keys only, live preview then confirm', async () => {
+  const props = 'motd=Old\nserver-port=25565\nrcon.password=hunter2\nmax-players=20\n';
+  const off = await setup({ staging: false, servers: { live0001: paper('L', { '/server.properties': props }) } });
+  try {
+    const r = await off.call('set_server_property', { key: 'motd', value: 'New', confirm: true });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /ALLOW_EDIT_SERVER_PROPERTIES/);
+  } finally {
+    await off.close();
+  }
+  const live = paper('L', { '/server.properties': props });
+  const h = await setup({ staging: false, editServerProperties: true, servers: { live0001: live } });
+  const file = () => new TextDecoder().decode(live.files.get('/server.properties') as Uint8Array);
+  try {
+    for (const [key, value] of [['server-port', '1'], ['rcon.password', 'x'], ['enable-query', 'true'], ['online-mode', 'false'], ['max-players', 'lots'], ['motd', 'a\nrcon.password=x']]) {
+      assert.equal((await h.call('set_server_property', { key, value, confirm: true })).isError, true, key);
+    }
+    const motd = String.raw`§aToXiiC SMP\nJava & Bedrock`; // literal backslash-n = second MOTD line
+    const preview = await h.call('set_server_property', { key: 'motd', value: motd });
+    assert.match(preview.text, /PREVIEW/);
+    assert.match(preview.text, /- motd=Old/);
+    assert.equal(file(), props);
+    const done = await h.call('set_server_property', { key: 'motd', value: motd, confirm: true });
+    assert.equal(done.isError, false, done.text);
+    assert.equal(file(), `motd=${motd}\nserver-port=25565\nrcon.password=hunter2\nmax-players=20\n`);
+    // Editing implies reading (secrets still redacted).
+    const read = await h.call('read_file', { path: 'server.properties' });
+    assert.equal(read.isError, false, read.text);
+    assert.ok(!read.text.includes('hunter2'));
+  } finally {
+    await h.close();
+  }
+});
