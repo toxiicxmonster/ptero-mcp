@@ -57,6 +57,7 @@ interface Target { name: ServerName; id: string; panel: Panel }
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_LIST_ENTRIES = 500;
 const MAX_WRITE_CHARS = 512 * 1024;
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const LOG_FILE = /^\/logs\/[A-Za-z0-9_.-]+\.log(\.gz)?$/;
@@ -316,6 +317,32 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     return text(`${t.name}:${p}\n\n${redactConfigSecrets(new TextDecoder().decode(bytes))}`);
   });
 
+  tool('list_files', {
+    title: 'List files',
+    description: `Read-only. List a folder's files and subfolders (names, sizes, modified time), optionally recursing up to 3 levels. Never lists inside world folders (they are shown, not opened). At most ${MAX_LIST_ENTRIES} entries.`,
+  }, {
+    server: serverArg,
+    path: z.string().optional().describe('Folder relative to the server root, e.g. plugins/MythicMobs. Default: the server root'),
+    depth: z.number().int().min(0).max(3).optional().describe('Subfolder levels to include. Default 0 (just this folder)'),
+  }, async ({ server: s, path, depth }) => {
+    const t = target(s);
+    const root = path === undefined || path.trim() === '' || /^[/\\.]+$/.test(path.trim()) ? '/' : readablePath(path);
+    const out: string[] = [];
+    let truncated = false;
+    const walk = async (dir: string, level: number) => {
+      const entries = (await t.panel.listDir(dir)).sort((a, b) => Number(a.is_file) - Number(b.is_file) || a.name.localeCompare(b.name));
+      for (const e of entries) {
+        if (out.length >= MAX_LIST_ENTRIES) { truncated = true; return; }
+        const p = `${dir === '/' ? '' : dir}/${e.name}`;
+        const world = dir === '/' && /^world([._-].*)?$/i.test(e.name);
+        out.push(e.is_file ? `${p}  (${formatBytes(e.size)}${e.modified_at ? `, ${e.modified_at.slice(0, 16).replace('T', ' ')}` : ''})` : `${p}/${world ? '  (world folder: not listed)' : ''}`);
+        if (!e.is_file && !e.is_symlink && !world && level < (depth ?? 0)) await walk(p, level + 1);
+      }
+    };
+    await walk(root, 0);
+    return text(`${t.name}:${root}${out.length ? '' : ' (empty)'}\n${out.join('\n')}${truncated ? `\n… stopped at ${MAX_LIST_ENTRIES} entries; list a subfolder or use a smaller depth.` : ''}`);
+  });
+
   tool('check_updates', {
     title: 'Check for updates',
     description: 'Read-only. Find addon and server-software updates from the update messages plugins/mods/Paper print at boot (the last boot\'s log is located automatically, since latest.log rotates daily). Each is marked auto-updatable (Modrinth/Hangar/SpigotMC resource link, or exact Modrinth match by file hash; use update_addons) or manual, with PAID/premium ones flagged. notify: true also posts a summary to the configured Discord webhook.',
@@ -503,7 +530,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   }, {
     project: z.string().describe('Modrinth or Hangar project slug, e.g. "luckperms"'),
     version: z.string().optional().describe('Exact version number; default: newest compatible'),
-    source: z.enum(['modrinth', 'hangar', 'spigotmc']).optional().describe('Default: Modrinth, then Hangar, then SpigotMC (free resources only, UNVERIFIED: no file hash)'),
+    source: z.enum(['modrinth', 'hangar', 'spigotmc', 'github']).optional().describe('Default: Modrinth, then Hangar, then SpigotMC (free resources only, UNVERIFIED: no file hash). github: only the allowlisted GitHub-release projects (NuVotifier, EssentialsX modules)'),
     server: serverArg,
     confirm: confirmArg,
   }, async ({ project, version, source, server: s, confirm }) => {

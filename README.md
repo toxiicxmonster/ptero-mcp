@@ -2,8 +2,8 @@
 
 A local [MCP](https://modelcontextprotocol.io) server that lets Claude Code help maintain Minecraft servers on a
 [Pterodactyl](https://pterodactyl.io) panel, through the panel's **Client API** only (`ptlc_` keys). It reads
-status, logs and configs, finds plugin updates from boot messages, installs addons from Modrinth, Hangar and
-SpigotMC, and makes guarded, audited changes. See [CLAUDE.md](CLAUDE.md) for every guardrail.
+status, logs and configs, finds plugin updates from boot messages, installs addons from Modrinth, Hangar,
+SpigotMC (plus NuVotifier and EssentialsX from their official GitHub releases, and EssentialsX dev builds on request), and makes guarded, audited changes. See [CLAUDE.md](CLAUDE.md) for every guardrail.
 
 ## Setup
 
@@ -47,9 +47,22 @@ claude mcp add ptero-maint -s user -e PTERO_URL=https://panel.example.com -e PTE
 
 On Windows use the full path, e.g. `node C:\Users\you\ptero-mcp\dist\src\index.js`.
 
+## Dashboard
+
+A local web page for the settings file, the live console and console input:
+
+```bash
+npm run dashboard        # or: ptero-mcp-dashboard [--port 8765]
+```
+
+Open the link it prints (it carries a per-run access token). It listens on 127.0.0.1 only. The API key and Discord
+webhook are never shown; leave those fields blank to keep them. Console commands follow the same blocklist as
+`send_command`, are refused in read-only mode, and are written to the audit log. Claude Code picks up saved settings at
+its next start; values passed with `claude mcp add -e ...` override the file.
+
 ## Tools
 
-Read-only: `server_status`, `detect_platform`, `tail_logs`, `diagnose_errors`, `list_addons`, `read_file`,
+Read-only: `server_status`, `detect_platform`, `tail_logs`, `diagnose_errors`, `list_addons`, `list_files`, `read_file`,
 `check_updates`, `diff_staging_vs_live` (with staging).
 
 Write (only with `READ_ONLY=false`): `send_command`, `write_file`, `set_server_property`, `install_addon`,

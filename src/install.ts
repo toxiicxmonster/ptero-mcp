@@ -32,7 +32,10 @@ export async function planInstall(
   const bytes = await market.download(resolved);
   const info = readAddon(`${dir}/${resolved.fileName}`, bytes);
   if (!resolved.hash && info.kind !== 'paper-plugin' && info.kind !== 'bukkit-plugin') {
-    throw new GuardError(`Refused: the file SpigotMC served for ${resolved.projectName} is not a Paper/Bukkit plugin jar.`);
+    throw new GuardError(`Refused: the file ${resolved.source === 'spigotmc' ? 'SpigotMC' : resolved.source} served for ${resolved.projectName} is not a Paper/Bukkit plugin jar.`);
+  }
+  if (resolved.expectedPlugin && info.name !== resolved.expectedPlugin) {
+    throw new GuardError(`Refused: the jar from ${resolved.source} is the plugin "${info.name}", not ${resolved.expectedPlugin}.`);
   }
   const existing = existingByDir[dir] ?? [];
   const target = `${dir}/${resolved.fileName}`;
@@ -46,7 +49,11 @@ export function describePlan(p: InstallPlan, serverName: string, backupFirst: bo
     `${p.resolved.projectName} ${p.resolved.version}${p.resolved.channel && p.resolved.channel !== 'release' ? ` (${p.resolved.channel.toUpperCase()}: no stable release supports this server)` : ''} from ${p.resolved.source} → ${p.dir}/${p.resolved.fileName} on ${serverName}`,
     p.resolved.hash
       ? `Verified ${p.resolved.hash.algorithm}: ${p.resolved.hash.value.slice(0, 16)}…; supports ${p.resolved.loaders.join('/')} on ${p.resolved.gameVersions.slice(-4).join(', ')}`
-      : `UNVERIFIED: SpigotMC publishes no file hash (downloaded sha256: ${createHash('sha256').update(p.bytes).digest('hex').slice(0, 16)}…). Author-tested versions: ${p.resolved.gameVersions.slice(-4).join(', ') || 'none listed'} (not checked against this server).`,
+      : p.resolved.source === 'essentialsx-ci'
+        ? `UNVERIFIED: EssentialsX dev build (${p.resolved.project}) from its own CI, which publishes no file hash (downloaded sha256: ${createHash('sha256').update(p.bytes).digest('hex').slice(0, 16)}…). It is the ${p.info.name} plugin; dev builds carry the newest Minecraft support but are not stable releases.`
+        : p.resolved.source === 'github'
+        ? `UNVERIFIED: this GitHub release publishes no file hash (downloaded sha256: ${createHash('sha256').update(p.bytes).digest('hex').slice(0, 16)}…). It is a ${p.info.name} plugin jar from ${p.resolved.project}; Minecraft versions are not listed (not checked against this server).`
+        : `UNVERIFIED: SpigotMC publishes no file hash (downloaded sha256: ${createHash('sha256').update(p.bytes).digest('hex').slice(0, 16)}…). Author-tested versions: ${p.resolved.gameVersions.slice(-4).join(', ') || 'none listed'} (not checked against this server).`,
     p.replaces.length ? `Replaces (moved to ${p.dir}/disabled/): ${p.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : 'Replaces: nothing',
     p.resolved.requiredDependencies.length ? `Required dependencies (not installed automatically): ${p.resolved.requiredDependencies.join(', ')}` : '',
     backupFirst ? 'A full backup is created first; nothing is changed if it fails.' : '',

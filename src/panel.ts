@@ -246,10 +246,16 @@ export class Panel {
    * Open the console websocket, run `action` once authenticated, and collect console output
    * for `collectMs`. With replayLogs, Wings first replays recent console history.
    */
-  async console(opts: { collectMs: number; replayLogs?: boolean; action?: () => Promise<void> }): Promise<string[]> {
+  /** A short-lived token and URL for the Wings console websocket. */
+  async websocketCredentials(): Promise<{ token: string; socket: string }> {
     const r = await this.api.get(`${this.base}/websocket`);
     const { token, socket } = r.data?.data ?? {};
     if (!token || !socket) throw new Error('Panel did not return websocket credentials.');
+    return { token, socket };
+  }
+
+  async console(opts: { collectMs: number; replayLogs?: boolean; action?: () => Promise<void> }): Promise<string[]> {
+    const { token, socket } = await this.websocketCredentials();
     const lines: string[] = [];
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(socket, { headers: { Origin: this.api.panelUrl } } as unknown as string[]);

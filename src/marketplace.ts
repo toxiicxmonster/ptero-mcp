@@ -1,21 +1,42 @@
-// Resolve and download addons from Modrinth, Hangar, SpigotMC (through Spiget; free resources, no hash) or GeyserMC (Geyser and Floodgate
-// only) ONLY. No arbitrary URLs: the download host must be on the allowlist, and the file hash the source's
+// Resolve and download addons from Modrinth, Hangar, SpigotMC (through Spiget; free resources, no hash), GeyserMC (Geyser and Floodgate
+// only), GitHub releases (allowlisted projects only, see GITHUB_PROJECTS) or EssentialsX's own CI (EssentialsX modules only,
+// on request with version "dev") ONLY. No arbitrary URLs: the download host must be on the allowlist, and the file hash the source's
 // API reports must match.
 
 import { createHash } from 'node:crypto';
 import { GuardError, safeJarName } from './guards.ts';
 import { COMPATIBLE_LOADERS, type Platform } from './platform.ts';
 
-export type Source = 'modrinth' | 'hangar' | 'geysermc' | 'spigotmc';
+export type Source = 'modrinth' | 'hangar' | 'geysermc' | 'spigotmc' | 'github' | 'essentialsx-ci';
 
 /** GeyserMC projects we may fetch from download.geysermc.org, and their Hangar slugs (used for MC-version metadata). */
 export const GEYSERMC_PROJECTS: Record<string, string> = { geyser: 'Geyser', floodgate: 'Floodgate' };
+
+/**
+ * Projects we may fetch from their official GitHub releases (approved by the owner on 2026-12-03), because they are
+ * published nowhere else we trust. Key: lowercased project name. name: shown to people. plugin: the exact plugin.yml
+ * name the jar must carry (NuVotifier registers itself as "Votifier" for compatibility). asset: which release jar to take
+ * (default: the first .jar). ci: the job on EssentialsX's Jenkins (ci.ender.zone) that also builds it, for version "dev".
+ * EssentialsX (approved by the owner on 2026-12-03): its website, essentialsx.net, links stable releases to GitHub and
+ * dev builds to ci.ender.zone; dev builds support new Minecraft versions before a stable release does.
+ */
+export const GITHUB_PROJECTS: Record<string, { repo: string; name: string; plugin: string; asset?: RegExp; ci?: string }> = {
+  nuvotifier: { repo: 'NuVotifier/NuVotifier', name: 'NuVotifier', plugin: 'Votifier' },
+  ...Object.fromEntries(
+    ['', 'Chat', 'Spawn', 'AntiBuild', 'Discord', 'DiscordLink', 'GeoIP', 'Protect', 'XMPP'].map((m) => [
+      `essentialsx${m.toLowerCase()}`,
+      { repo: 'EssentialsX/Essentials', name: `EssentialsX${m}`, plugin: `Essentials${m}`, asset: new RegExp(`^EssentialsX${m}-\\d[^/]*\\.jar$`), ci: 'EssentialsX' },
+    ]),
+  ),
+};
 
 export interface MarketplaceOptions {
   modrinthApi?: string;
   hangarApi?: string;
   geysermcApi?: string;
   spigetApi?: string;
+  githubApi?: string;
+  essentialsxCi?: string;
   allowedDownloadHosts?: string[];
   timeoutMs?: number;
   maxBytes?: number;
@@ -30,11 +51,13 @@ export interface ResolvedAddon {
   fileName: string;
   url: string;
   size?: number;
-  /** Missing only for SpigotMC, which publishes no file hashes: such installs are labelled UNVERIFIED. */
+  /** Missing only for SpigotMC and digest-less GitHub releases: such installs are labelled UNVERIFIED. */
   hash?: { algorithm: 'sha512' | 'sha1' | 'sha256'; value: string };
   loaders: string[];
   gameVersions: string[];
   requiredDependencies: string[];
+  /** GitHub: the plugin.yml name the downloaded jar must have. */
+  expectedPlugin?: string;
 }
 
 const DEFAULTS = {
@@ -42,7 +65,10 @@ const DEFAULTS = {
   hangarApi: 'https://hangar.papermc.io/api/v1',
   geysermcApi: 'https://download.geysermc.org/v2',
   spigetApi: 'https://api.spiget.org/v2',
-  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io', 'download.geysermc.org', 'api.spiget.org', 'cdn.spiget.org'],
+  githubApi: 'https://api.github.com',
+  essentialsxCi: 'https://ci.ender.zone',
+  allowedDownloadHosts: ['cdn.modrinth.com', 'hangarcdn.papermc.io', 'hangar.papermc.io', 'download.geysermc.org', 'api.spiget.org', 'cdn.spiget.org',
+    'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'ci.ender.zone'],
 };
 
 export class Marketplace {
@@ -50,6 +76,8 @@ export class Marketplace {
   private readonly hangarApi: string;
   private readonly geysermcApi: string;
   private readonly spigetApi: string;
+  private readonly githubApi: string;
+  private readonly essentialsxCi: string;
   private readonly allowedHosts: Set<string>;
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
@@ -59,6 +87,8 @@ export class Marketplace {
     this.hangarApi = opts.hangarApi ?? DEFAULTS.hangarApi;
     this.geysermcApi = opts.geysermcApi ?? DEFAULTS.geysermcApi;
     this.spigetApi = opts.spigetApi ?? DEFAULTS.spigetApi;
+    this.githubApi = opts.githubApi ?? DEFAULTS.githubApi;
+    this.essentialsxCi = opts.essentialsxCi ?? DEFAULTS.essentialsxCi;
     this.allowedHosts = new Set(opts.allowedDownloadHosts ?? DEFAULTS.allowedDownloadHosts);
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.maxBytes = opts.maxBytes ?? 100 * 1024 * 1024;
@@ -76,7 +106,13 @@ export class Marketplace {
 
     const geyser = GEYSERMC_PROJECTS[project.toLowerCase()] !== undefined;
     // Geyser/Floodgate: GeyserMC's own site first (it has the newest builds), then the marketplaces.
-    const sources: Source[] = opts.source ? [opts.source] : geyser ? ['geysermc', 'modrinth', 'hangar'] : ['modrinth', 'hangar', 'spigotmc'];
+    const github = GITHUB_PROJECTS[project.toLowerCase()] !== undefined;
+    // GitHub-only projects: the marketplaces first (in case they move there), then their official GitHub releases.
+    const ci = GITHUB_PROJECTS[project.toLowerCase()]?.ci !== undefined;
+    // version "dev": EssentialsX's CI build, only for EssentialsX modules and only when asked for.
+    if (opts.version === 'dev' && !ci) throw new GuardError('Refused: version "dev" is only offered for EssentialsX modules (from EssentialsX\'s own CI).');
+    const sources: Source[] = opts.version === 'dev' ? ['essentialsx-ci']
+      : opts.source ? [opts.source] : geyser ? ['geysermc', 'modrinth', 'hangar'] : github ? ['modrinth', 'hangar', 'github'] : ['modrinth', 'hangar', 'spigotmc'];
     const notFound: string[] = [];
     let incompatible: GuardError | undefined;
     for (const source of sources) {
@@ -88,6 +124,10 @@ export class Marketplace {
         if (opts.source === 'geysermc') throw new GuardError('Refused: GeyserMC downloads are only used for the latest Geyser/Floodgate on Paper/Spigot servers.');
         continue;
       }
+      if (source === 'github' && (!github || !loaders.includes('spigot'))) {
+        if (opts.source === 'github') throw new GuardError(`Refused: GitHub downloads are only used for ${Object.values(GITHUB_PROJECTS).map((p) => p.name).join(', ')} on Paper/Spigot servers.`);
+        continue;
+      }
       if (source === 'spigotmc' && !loaders.includes('spigot')) {
         if (opts.source === 'spigotmc') throw new GuardError(`Refused: SpigotMC only hosts Spigot/Paper plugins; this server is ${platform}.`);
         continue;
@@ -96,6 +136,8 @@ export class Marketplace {
         const r = source === 'spigotmc' ? await this.resolveSpigot(project, opts.version)
           : source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version)
           : source === 'hangar' ? await this.resolveHangar(project, mcVersion, opts.version)
+          : source === 'github' ? await this.resolveGitHub(project.toLowerCase(), opts.version)
+          : source === 'essentialsx-ci' ? await this.resolveEssentialsXCi(project.toLowerCase())
           : await this.resolveGeyserMC(project.toLowerCase(), mcVersion);
         if (r) return r;
         notFound.push(source);
@@ -135,6 +177,51 @@ export class Marketplace {
       fileName: safeJarName(`${base}-${version.replace(/[^A-Za-z0-9._-]+/g, '')}.jar`),
       url: `${this.spigetApi}/resources/${res.id}/download`, loaders: ['spigot', 'paper'],
       gameVersions: Array.isArray(res.testedVersions) ? res.testedVersions : [], requiredDependencies: [],
+    };
+  }
+
+  /**
+   * An allowlisted project's official GitHub release (latest, or the tag asked for). The first .jar asset is used. GitHub's
+   * published sha256 digest is verified when the release has one; older releases have none, so those installs are
+   * UNVERIFIED and planInstall requires a Paper/Bukkit plugin jar with exactly the expected plugin name.
+   */
+  private async resolveGitHub(project: string, wanted?: string): Promise<ResolvedAddon | undefined> {
+    const p = GITHUB_PROJECTS[project];
+    if (!p) return undefined;
+    const rel = await this.json(`${this.githubApi}/repos/${p.repo}/releases/${wanted ? `tags/${encodeURIComponent(wanted)}` : 'latest'}`);
+    if (!rel?.tag_name) return undefined;
+    if (rel.draft || rel.prerelease) throw new GuardError(`Refused: ${p.name} ${rel.tag_name} is a draft or pre-release.`);
+    const asset = (rel.assets ?? []).find((a: any) => (p.asset ?? /\.jar$/i).test(a.name ?? ''));
+    if (!asset?.browser_download_url) throw new GuardError(`Refused: ${p.name} ${rel.tag_name} has no .jar on its GitHub release.`);
+    const digest = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest ?? ''));
+    const version = String(rel.tag_name).replace(/^v/i, '');
+    return {
+      source: 'github', project: p.repo, projectName: p.name, version, channel: 'release',
+      fileName: safeJarName(`${p.name}-${version.replace(/[^A-Za-z0-9._-]+/g, '')}.jar`),
+      url: asset.browser_download_url, size: asset.size,
+      ...(digest ? { hash: { algorithm: 'sha256' as const, value: digest[1]! } } : {}),
+      loaders: ['spigot', 'paper'], gameVersions: [], requiredDependencies: [], expectedPlugin: p.plugin,
+    };
+  }
+
+  /**
+   * The newest successful EssentialsX dev build from its Jenkins (the "dev builds" on essentialsx.net). Jenkins
+   * publishes no file hash, so these installs are UNVERIFIED; planInstall requires the expected plugin name.
+   */
+  private async resolveEssentialsXCi(project: string): Promise<ResolvedAddon | undefined> {
+    const p = GITHUB_PROJECTS[project];
+    if (!p?.ci || !p.asset) return undefined;
+    const job = `${this.essentialsxCi}/job/${encodeURIComponent(p.ci)}`;
+    const build = await this.json(`${job}/lastSuccessfulBuild/api/json?tree=number,artifacts%5BfileName,relativePath%5D`);
+    if (!build?.number) return undefined;
+    const art = (build.artifacts ?? []).find((a: any) => p.asset!.test(a.fileName ?? ''));
+    if (!art?.relativePath) throw new GuardError(`Refused: EssentialsX dev build #${build.number} has no ${p.name} jar.`);
+    const version = String(art.fileName).replace(/^[A-Za-z]+-/, '').replace(/\.jar$/i, '');
+    return {
+      source: 'essentialsx-ci', project: `${p.ci} #${build.number}`, projectName: p.name, version, channel: 'release',
+      fileName: safeJarName(String(art.fileName)),
+      url: `${job}/${build.number}/artifact/${String(art.relativePath).split('/').map(encodeURIComponent).join('/')}`,
+      loaders: ['spigot', 'paper'], gameVersions: [], requiredDependencies: [], expectedPlugin: p.plugin,
     };
   }
 
@@ -233,8 +320,8 @@ export class Marketplace {
     const bytes = res.body as Uint8Array;
     if (bytes.length > this.maxBytes) throw new GuardError(`Refused: file is larger than ${this.maxBytes} bytes.`);
     if (!addon.hash) {
-      if (addon.source !== 'spigotmc') throw new GuardError(`Refused: ${addon.source} did not provide a file hash.`);
-      return bytes; // SpigotMC: no published hash; planInstall checks it is a real plugin jar and the preview says UNVERIFIED.
+      if (addon.source !== 'spigotmc' && addon.source !== 'github' && addon.source !== 'essentialsx-ci') throw new GuardError(`Refused: ${addon.source} did not provide a file hash.`);
+      return bytes; // SpigotMC / digest-less GitHub: planInstall checks it is a real plugin jar and the preview says UNVERIFIED.
     }
     const actual = createHash(addon.hash.algorithm).update(bytes).digest('hex');
     if (actual.toLowerCase() !== addon.hash.value.toLowerCase()) {

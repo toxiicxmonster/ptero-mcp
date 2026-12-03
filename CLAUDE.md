@@ -24,6 +24,11 @@ Do not add frameworks or other dependencies.
 - `src/settings.ts`: settings file (`%APPDATA%\ptero-mcp\config.json` or `~/.config/ptero-mcp/config.json`,
   or `$PTERO_MCP_CONFIG`). Environment variables override it. It holds the update overrides and the Discord webhook.
 - `src/notify.ts`: Discord webhook summaries.
+- `src/dashboard.ts`, `src/dashboard-page.ts`, `src/dashboard-main.ts`, `src/console-stream.ts`: the local web dashboard
+  (`npm run dashboard`): settings form, live console (Wings websocket → SSE) and console input. It listens on 127.0.0.1
+  only, needs the per-run access token (cookie), checks Host and Origin, and never sends the API key or webhook to the
+  browser. Console input uses `checkCommand()`, is refused when READ_ONLY is on, and is audited as `dashboard_command`.
+  It is typed by a person, so there is no confirm step or write cap. Keep it dependency-free (no frameworks).
 - `scripts/probe.ts`: read-only API discovery. Re-run after panel upgrades.
 - `test/`: `node:test` suites against `test/mock-panel.ts` (mock panel, Wings upload, Modrinth, Hangar, CDN).
 
@@ -65,6 +70,14 @@ matching update to the tests and this file.
    (`api.spiget.org`/`cdn.spiget.org`). SpigotMC publishes no hash and only author-typed tested versions, so these
    installs are **free resources only**, must parse as a Paper/Bukkit plugin jar, are labelled **UNVERIFIED** with
    the downloaded SHA-256 shown, and tested versions are shown, not enforced. Premium and external resources are refused.
+   Also approved that day: **NuVotifier only** (`GITHUB_PROJECTS` in `src/marketplace.ts`) may come from its official GitHub
+   releases (`api.github.com`, assets on `github.com`/`*.githubusercontent.com`), because it is published nowhere else. GitHub's
+   published sha256 digest is verified when present; releases without one are labelled **UNVERIFIED** with the SHA-256 shown,
+   and the jar must be a Paper/Bukkit plugin whose plugin.yml name is exactly the allowlisted one (`Votifier` for NuVotifier). Other projects never come from GitHub.
+   Also approved that day: **EssentialsX modules only** (EssentialsX, -Chat, -Spawn and the other official modules) from
+   the sources its website essentialsx.net uses: stable releases from GitHub (`EssentialsX/Essentials`, digest verified when
+   published) and, **only when `version: "dev"` is asked for**, the newest successful build on its Jenkins (`ci.ender.zone`).
+   Jenkins publishes no hash, so dev installs are **UNVERIFIED** and the jar's plugin.yml name must match the module.
 7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted by a tool
    (the owner may ask for a one-off, audited cleanup).
 8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20).

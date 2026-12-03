@@ -11,6 +11,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "start": "node dist/src/index.js",
+    "dashboard": "node dist/src/dashboard-main.js",
     "probe": "node --env-file-if-exists=.env scripts/probe.ts",
     "prepare": "tsc",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
@@ -34,7 +35,8 @@
     "claude"
   ],
   "bin": {
-    "ptero-mcp": "dist/src/index.js"
+    "ptero-mcp": "dist/src/index.js",
+    "ptero-mcp-dashboard": "dist/src/dashboard-main.js"
   },
   "files": [
     "dist/src",

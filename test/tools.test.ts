@@ -296,6 +296,39 @@ test('GeyserMC source: only Geyser/Floodgate, MC version checked via Hangar, has
   }
 });
 
+test('GitHub releases: only allowlisted NuVotifier, digest verified when published, plugin name enforced', async () => {
+  const staging = paper('S');
+  const nv = makeZip({ 'plugin.yml': 'name: Votifier\nversion: 2.7.3\nmain: com.vexsoftware.votifier.NuVotifierBukkit\n' });
+  const gh: { tag: string; bytes: Uint8Array; digest?: 'none' | 'good' | 'bad' } = { tag: 'v2.7.3', bytes: nv, digest: 'none' };
+  const h = await setup({ servers: { live0001: paper('L'), stag0001: staging }, github: { 'NuVotifier/NuVotifier': gh, 'Evil/Repo': gh } });
+  try {
+    const r = await h.call('install_addon', { project: 'nuvotifier' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /NuVotifier 2\.7\.3 from github/);
+    assert.match(r.text, /UNVERIFIED/);
+    assert.ok(staging.files.has('/plugins/NuVotifier-2.7.3.jar'));
+
+    gh.digest = 'bad';
+    const bad = await h.call('install_addon', { project: 'nuvotifier', source: 'github' });
+    assert.equal(bad.isError, true);
+    assert.match(bad.text, /sha256 .* does not match/);
+
+    gh.digest = 'none';
+    gh.bytes = makeZip({ 'plugin.yml': 'name: SomethingElse\nversion: 1\nmain: x.Y\n' });
+    const wrong = await h.call('install_addon', { project: 'nuvotifier', source: 'github' });
+    assert.equal(wrong.isError, true);
+    assert.match(wrong.text, /not Votifier/);
+
+    // Projects that are not allowlisted never come from GitHub.
+    const other = await h.call('install_addon', { project: 'Repo', source: 'github' });
+    assert.equal(other.isError, true);
+    assert.match(other.text, /only used for NuVotifier/);
+    assert.ok(!h.mock.requests.some((q) => q.includes('/github/repos/Evil')));
+  } finally {
+    await h.close();
+  }
+});
+
 test('set_server_property: owner setting, allowlisted keys only, live preview then confirm', async () => {
   const props = 'motd=Old\nserver-port=25565\nrcon.password=hunter2\nmax-players=20\n';
   const off = await setup({ staging: false, servers: { live0001: paper('L', { '/server.properties': props }) } });
@@ -355,6 +388,58 @@ test('SpigotMC via Spiget: free plugin jars install as UNVERIFIED; premium, exte
     assert.match((await h.call('install_addon', { project: '222' })).text, /not hosted on SpigotMC/);
     assert.match((await h.call('install_addon', { project: '333' })).text, /not a Paper\/Bukkit plugin jar/);
     assert.ok(!staging.files.has('/plugins/NotAPlugin-1.0.jar'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('list_files: lists folders with depth, shows but never opens world folders, refuses protected paths', async () => {
+  const h = await setup({ servers: { live0001: paper('L', { '/plugins/ExamplePlugin/items/a.yml': 'x: 1\n' }) }, staging: false });
+  try {
+    const root = await h.call('list_files', {});
+    assert.equal(root.isError, false, root.text);
+    assert.match(root.text, /\/plugins\//);
+    assert.match(root.text, /\/world\/ {2}\(world folder: not listed\)/);
+    assert.ok(!root.text.includes('level.dat'));
+
+    const deep = await h.call('list_files', { path: 'plugins', depth: 2 });
+    assert.match(deep.text, /\/plugins\/ExamplePlugin\/items\/a\.yml/);
+    assert.match(deep.text, /\/plugins\/example-plugin\.jar {2}\(/);
+
+    const shallow = await h.call('list_files', { path: 'plugins' });
+    assert.ok(!shallow.text.includes('items/a.yml'));
+
+    const world = await h.call('list_files', { path: 'world', depth: 3 });
+    assert.equal(world.isError, true);
+    assert.match(world.text, /world folder/);
+    assert.equal((await h.call('list_files', { path: '../etc' })).isError, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test('EssentialsX dev builds: only on request, only EssentialsX modules, right module jar, plugin name enforced', async () => {
+  const staging = paper('S', { '/plugins/EssentialsXChat-2.22.0.jar': makeZip({ 'plugin.yml': 'name: EssentialsChat\nversion: 2.22.0\nmain: x.Chat\n' }) });
+  const core = makeZip({ 'plugin.yml': 'name: Essentials\nversion: 2.22.1-dev+28\nmain: x.Ess\n' });
+  const chat = makeZip({ 'plugin.yml': 'name: EssentialsChat\nversion: 2.22.1-dev+28\nmain: x.Chat\n' });
+  const ci = { number: 1833, jars: { 'EssentialsX-2.22.1-dev+28-f8724e2.jar': core, 'EssentialsXChat-2.22.1-dev+28-f8724e2.jar': chat } as Record<string, Uint8Array> };
+  const h = await setup({ servers: { live0001: paper('L'), stag0001: staging }, essxCi: ci });
+  try {
+    const r = await h.call('install_addon', { project: 'EssentialsXChat', version: 'dev' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /EssentialsXChat 2\.22\.1-dev\+28-f8724e2 from essentialsx-ci/);
+    assert.match(r.text, /UNVERIFIED: EssentialsX dev build \(EssentialsX #1833\)/);
+    assert.ok(staging.files.has('/plugins/EssentialsXChat-2.22.1-dev+28-f8724e2.jar'));
+    assert.ok(staging.files.has('/plugins/disabled/EssentialsXChat-2.22.0.jar'), 'old module moved to disabled/');
+
+    const other = await h.call('install_addon', { project: 'luckperms', version: 'dev' });
+    assert.equal(other.isError, true);
+    assert.match(other.text, /only offered for EssentialsX/);
+
+    ci.jars['EssentialsX-2.22.1-dev+28-f8724e2.jar'] = makeZip({ 'plugin.yml': 'name: NotEssentials\nversion: 1\nmain: x.Y\n' });
+    const wrong = await h.call('install_addon', { project: 'EssentialsX', version: 'dev' });
+    assert.equal(wrong.isError, true);
+    assert.match(wrong.text, /not Essentials\b/);
   } finally {
     await h.close();
   }

@@ -48,6 +48,10 @@ export interface MockOptions {
   spiget?: Record<string, { name: string; version: string; bytes: Uint8Array; premium?: boolean; external?: boolean; tested?: string[] }>;
   /** GeyserMC download API: project -> latest build (spigot download). */
   geysermc?: Record<string, { version: string; build: number; bytes: Uint8Array; badHash?: boolean }>;
+  /** GitHub releases: "owner/repo" -> latest release with one jar asset. digest: published sha256 (none, correct or wrong). */
+  github?: Record<string, { tag: string; bytes: Uint8Array; digest?: 'none' | 'good' | 'bad' }>;
+  /** EssentialsX Jenkins: last successful build number and its jars (file name -> bytes). */
+  essxCi?: { number: number; jars: Record<string, Uint8Array> };
   modrinthByHash?: Record<string, { current: { id: string; project_id: string; version_number: string }; latest?: { id: string; project_id: string; version_number: string } }>;
 }
 
@@ -124,6 +128,31 @@ export async function startMockPanel(opts: MockOptions) {
       }
       return send(res, 200, { project_id: m[1], project_name: m[1] === 'floodgate' ? 'Floodgate' : 'Geyser', version: g.version, build: g.build,
         downloads: { spigot: { name: `${m[1]}-spigot.jar`, sha256: g.badHash ? '00'.repeat(32) : createHash('sha256').update(g.bytes).digest('hex') } } });
+    }
+    m = /^\/github\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(p);
+    if (m) {
+      const g = opts.github?.[m[1]!];
+      if (!g) return send(res, 404, {});
+      const digest = g.digest === 'good' ? `sha256:${createHash('sha256').update(g.bytes).digest('hex')}` : g.digest === 'bad' ? `sha256:${'00'.repeat(32)}` : null;
+      return send(res, 200, { tag_name: g.tag, draft: false, prerelease: false,
+        assets: [{ name: 'nuvotifier.jar', size: g.bytes.length, digest, browser_download_url: `${base}/ghdl/${m[1]}/nuvotifier.jar` }] });
+    }
+    if (p === '/essx/job/EssentialsX/lastSuccessfulBuild/api/json' && opts.essxCi) {
+      return send(res, 200, { number: opts.essxCi.number, artifacts: Object.keys(opts.essxCi.jars).map((f) => ({ fileName: f, relativePath: `jars/${f}` })) });
+    }
+    m = /^\/essx\/job\/EssentialsX\/(\d+)\/artifact\/jars\/([^/]+)$/.exec(p);
+    if (m && opts.essxCi) {
+      const bytes = opts.essxCi.jars[decodeURIComponent(m[2]!)];
+      if (!bytes || Number(m[1]) !== opts.essxCi.number) return send(res, 404, {});
+      res.writeHead(200, { 'content-type': 'application/java-archive' });
+      return res.end(bytes);
+    }
+    m = /^\/ghdl\/([^/]+\/[^/]+)\/[^/]+$/.exec(p);
+    if (m) {
+      const g = opts.github?.[m[1]!];
+      if (!g) return send(res, 404, {});
+      res.writeHead(200, { 'content-type': 'application/java-archive' });
+      return res.end(g.bytes);
     }
     // Spiget (SpigotMC mirror): resource, search, latest version, download.
     m = /^\/spiget\/v2\/(?:resources\/(\d+)(\/versions\/latest|\/download)?|search\/resources\/([^/]+))$/.exec(p);
