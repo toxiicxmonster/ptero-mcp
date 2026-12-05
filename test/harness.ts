@@ -16,7 +16,7 @@ import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
@@ -37,7 +37,8 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
   registerTools(server, {
     cfg, api, market, limits,
     audit: new AuditLog(auditFile, api.redact),
-    ping: async () => ({ version: undefined, online: 3, max: 20 }),
+    ping: async () => ({ version: undefined, online: opts.online ?? 3, max: 20 }),
+    announceStepMs: 1,
     backup: { pollMs: 5, timeoutMs: 2000 },
     consoleCollectMs: 10,
     overrides: opts.overrides,

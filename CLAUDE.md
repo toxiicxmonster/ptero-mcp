@@ -84,7 +84,9 @@ matching update to the tests and this file.
    `sha256` argument, and which parses as a Paper/Bukkit plugin. Minecraft versions are not checked. It follows rule 5
    (staging only when configured; live needs confirm and a backup; old jars to `disabled/`). Tests: `test/upload.test.ts`.
 7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted by a tool
-   (the owner may ask for a one-off, audited cleanup).
+   (the owner may ask for a one-off, audited cleanup). **Restart announcement (owner rule, 2026-12-05):** before the
+   restart signal, if the server is running and players are online (or the count cannot be read), it always says a
+   30-second warning in chat, then counts down from 10. Never add a way to skip it.
 8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20).
 9. **Audit log:** append-only `audit.jsonl`. Every attempted, previewed, refused, completed and failed mutation
    is recorded. File contents are logged as length + sha256 only; secrets are redacted.
