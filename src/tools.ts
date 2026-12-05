@@ -50,6 +50,7 @@ export interface Deps {
   limits: SessionLimits;
   ping?: typeof realPing;
   backup?: { timeoutMs?: number; pollMs?: number };
+  announceStepMs?: number; // restart countdown tick, default 1000 (tests use less)
   consoleCollectMs?: number;
   overrides?: Record<string, Override>; // per-addon update overrides from the settings file
   discordWebhook?: string;
@@ -200,6 +201,34 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   }
 
   const backupName = (why: string) => `ptero-mcp ${why} ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+
+  /** Online player count from a server list ping; undefined when it cannot be read. */
+  async function onlinePlayers(t: Target): Promise<number | undefined> {
+    const d = await t.panel.details().catch(() => undefined);
+    if (!d?.allocation) return undefined;
+    const p = await pingFn(d.allocation.host, d.allocation.port).catch(() => undefined);
+    return typeof p?.online === 'number' ? p.online : undefined;
+  }
+
+  /**
+   * Required before every restart (owner rule, 2026-12-05): if players are online, or the count cannot be
+   * read while the server runs, warn 30 seconds ahead, then count down from 10 in chat.
+   */
+  async function announceRestart(t: Target): Promise<string> {
+    const state = (await t.panel.resources().catch(() => undefined))?.state;
+    if (state && state !== 'running') return `Server is ${state}: no announcement needed.`;
+    const online = await onlinePlayers(t);
+    if (online === 0) return 'No players online: no announcement needed.';
+    const tick = deps.announceStepMs ?? 1000;
+    const wait = (n: number) => new Promise((r) => setTimeout(r, n * tick));
+    await t.panel.sendCommand('say The server is restarting in 30 seconds.');
+    await wait(20);
+    for (let i = 10; i >= 1; i--) {
+      await t.panel.sendCommand(`say Restarting in ${i}...`);
+      await wait(1);
+    }
+    return `Announced to ${online ?? 'an unknown number of'} player(s): 30-second warning, then a 10-second countdown.`;
+  }
 
   async function backupStep(t: Target, why: string): Promise<string> {
     const b = await t.panel.backupAndWait(backupName(why), deps.backup);
@@ -673,7 +702,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('backup_then_restart', {
     title: 'Backup then restart',
-    description: 'DESTRUCTIVE (restarts the server, kicks players). Create a backup, wait for it to finish successfully, then restart. Aborts without restarting if the backup fails, times out, or the backup cap is reached. 30s cooldown between power actions. Live needs confirm: true.',
+    description: 'DESTRUCTIVE (restarts the server, kicks players). Create a backup, wait for it to finish successfully, then restart. Aborts without restarting if the backup fails, times out, or the backup cap is reached. When players are (or may be) online it always announces first: a 30-second warning, then a 10-second countdown in chat. 30s cooldown between power actions. Live needs confirm: true.',
     destructive: true,
   }, { server: serverArg, confirm: confirmArg }, async ({ server: s, confirm }) => {
     const t = target(s);
@@ -682,7 +711,8 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       validate: () => limits.checkPower(),
       preview: async () => {
         const [d, b, r] = await Promise.all([t.panel.details(), t.panel.listBackups(), t.panel.resources()]);
-        return `Would create a backup of LIVE (${b.length}/${d.backupLimit ?? '?'} backups used, disk ${formatBytes(r.disk_bytes ?? 0)}), wait for it to succeed, then restart. Current state: ${r.state}.`;
+        const online = await onlinePlayers(t);
+        return `Would create a backup of LIVE (${b.length}/${d.backupLimit ?? '?'} backups used, disk ${formatBytes(r.disk_bytes ?? 0)}), wait for it to succeed, ${online === 0 ? 'then restart (no players online, so no announcement)' : `announce the restart (${online ?? 'unknown number of'} player(s) online: 30-second warning, then a 10-second countdown), then restart`}. Current state: ${r.state}.`;
       },
       run: async () => {
         limits.checkPower();
@@ -693,9 +723,10 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
           if (err instanceof BackupError) throw new Error(`${err.message} Server was NOT restarted.`);
           throw err;
         }
+        const announced = await announceRestart(t);
         limits.markPower();
         await t.panel.power('restart');
-        return `${backup}\nRestart signal sent to ${t.name}.`;
+        return `${backup}\n${announced}\nRestart signal sent to ${t.name}.`;
       },
     });
   });

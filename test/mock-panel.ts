@@ -208,7 +208,7 @@ export async function startMockPanel(opts: MockOptions) {
       return send(res, 200, { object: 'server', attributes: {
         identifier: m[1], name: s.name, docker_image: 'ghcr.io/pterodactyl/yolks:java_21', invocation: 'java -jar server.jar',
         limits: { memory: 4096 }, feature_limits: { backups: s.backupLimit }, sftp_details: { ip: '127.0.0.1', port: 2022 },
-        relationships: { egg: { object: 'egg', attributes: { name: s.egg } }, allocations: { object: 'list', data: [] } },
+        relationships: { egg: { object: 'egg', attributes: { name: s.egg } }, allocations: { object: 'list', data: [{ object: 'allocation', attributes: { ip: '127.0.0.1', port: 25565, is_default: true } }] } },
       } });
     }
     if (sub === '/resources') return send(res, 200, { object: 'stats', attributes: { current_state: s.state, resources: { memory_bytes: 1e9, cpu_absolute: 12.5, disk_bytes: 2e9, uptime: 3_600_000 } } });
