@@ -30,6 +30,7 @@ Environment variables win. See [.env.example](.env.example) for all of them:
 | `STAGING_SERVER_ID` | Optional, recommended: a copy to try changes on first |
 | `READ_ONLY` | `true` (default) registers read-only tools only |
 | `ALLOW_READ_SERVER_PROPERTIES`, `ALLOW_EDIT_SERVER_PROPERTIES` | Owner switches for `server.properties` |
+| `LOCAL_UPLOAD_DIR` | Optional absolute folder on your PC: turns on `upload_plugin` for jars you download yourself |
 
 ## Add it to Claude Code
 
@@ -66,7 +67,9 @@ Read-only: `server_status`, `detect_platform`, `tail_logs`, `diagnose_errors`, `
 `check_updates`, `diff_staging_vs_live` (with staging).
 
 Write (only with `READ_ONLY=false`): `send_command`, `write_file`, `set_server_property`, `install_addon`,
-`update_addons`, `remove_addon`, `backup_then_restart`, `promote_file` (with staging).
+`update_addons`, `remove_addon`, `backup_then_restart`, `promote_file` (with staging), `upload_plugin` (with
+`LOCAL_UPLOAD_DIR`: a plugin jar from that folder whose SHA-256 matches the hash you give, for plugins that are
+not on Modrinth/Hangar/SpigotMC or not listed for your Minecraft version).
 
 Every attempted, previewed, refused, completed and failed change is logged to `audit.jsonl`.
 

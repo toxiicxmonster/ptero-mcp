@@ -1,5 +1,7 @@
 // Configuration from environment variables. Fails fast with a clear message.
 
+import { isAbsolute } from 'node:path';
+
 export type ServerName = 'live' | 'staging';
 
 export interface Config {
@@ -11,6 +13,7 @@ export interface Config {
   allowReadServerProperties: boolean; // ALLOW_READ_SERVER_PROPERTIES, default false (read-only, secrets redacted)
   allowEditServerProperties: boolean; // ALLOW_EDIT_SERVER_PROPERTIES, default false (set_server_property; implies read)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
+  localUploadDir?: string; // LOCAL_UPLOAD_DIR: absolute folder upload_plugin may read jars from; unset = no upload_plugin
 }
 
 export class ConfigError extends Error {}
@@ -69,6 +72,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError('MAX_WRITES_PER_SESSION must be a whole number from 1 to 500 (default 20).');
   }
 
+  const localUploadDir = env.LOCAL_UPLOAD_DIR?.trim() || undefined;
+  if (localUploadDir && !isAbsolute(localUploadDir)) throw new ConfigError('LOCAL_UPLOAD_DIR must be an absolute folder path.');
+
   return {
     panelUrl: url.origin + url.pathname.replace(/\/+$/, ''),
     clientKey,
@@ -78,5 +84,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowEditServerProperties: env.ALLOW_EDIT_SERVER_PROPERTIES?.trim().toLowerCase() === 'true',
     allowReadServerProperties: ['ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES'].some((k) => env[k]?.trim().toLowerCase() === 'true'),
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
+    localUploadDir,
   };
 }

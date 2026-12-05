@@ -2,6 +2,9 @@
 // Every mutation goes through mutate(), which enforces: validation before preview, confirm: true for live,
 // the per-session write cap, and the audit log. Do not call Panel write methods outside mutate().
 
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -13,7 +16,7 @@ import {
   addonJarPath, checkCommand, GuardError, readablePath, redactConfigSecrets, REDACTION_MARKER, writablePath,
   type AuditLog, type SessionLimits,
 } from './guards.ts';
-import { applyInstall, describePlan, disableJar, planInstall, type InstallPlan } from './install.ts';
+import { applyInstall, describePlan, disableJar, planInstall, planLocalUpload, type InstallPlan } from './install.ts';
 import type { Marketplace } from './marketplace.ts';
 import { sendDiscord, updateSummary } from './notify.ts';
 import { BackupError, Panel } from './panel.ts';
@@ -553,6 +556,41 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     });
   });
 
+  // Owner-approved 2026-12-05: install a plugin jar the owner downloaded themselves (from a site that is not a
+  // marketplace, or a version the marketplace does not list for this server), only from LOCAL_UPLOAD_DIR and
+  // only when its SHA-256 matches the hash the owner gives. Otherwise it follows rule 5 like install_addon.
+  if (cfg.localUploadDir) {
+    const uploadDir = cfg.localUploadDir;
+    tool('upload_plugin', {
+      title: 'Upload plugin jar',
+      description: `DESTRUCTIVE (adds/replaces a jar). Upload a Paper/Bukkit plugin jar from the owner's upload folder on this PC (${uploadDir}) to plugins/. Only a bare file name inside that folder is accepted, and the file's SHA-256 must match the sha256 argument (the hash its publisher lists). Minecraft versions are not checked. Older jars of the same plugin are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.`,
+      destructive: true,
+    }, {
+      file: z.string().describe(`Jar file name inside ${uploadDir}, e.g. "MyPlugin-1.0.jar"`),
+      sha256: z.string().describe('Expected SHA-256 of the jar (64 hex characters), as its publisher lists it'),
+      server: serverArg,
+      confirm: confirmArg,
+    }, async ({ file, sha256, server: s, confirm }) => {
+      const { t, backupFirst } = addonTarget(s);
+      let plan: InstallPlan | undefined;
+      return mutate({
+        tool: 'upload_plugin', target: t, args: { file, sha256 }, confirm,
+        validate: async () => {
+          plan = planLocalUpload(await platformOf(t), await listAddons(t), file, readLocalJar(uploadDir, file, sha256), sha256.toLowerCase());
+        },
+        preview: async () => (plan!.same ? `Already installed: ${plan!.same.file} (${plan!.same.version}). Nothing would change.` : `Would upload:\n${describePlan(plan!, t.name, backupFirst)}`),
+        run: async () => {
+          const p = plan!;
+          if (p.same) return `Already installed: ${p.same.file} (${p.same.version}). Nothing changed.`;
+          const steps: string[] = [];
+          if (backupFirst) steps.push(await backupStep(t, 'before upload'));
+          steps.push(...(await applyInstall(t.panel, p)));
+          return `Uploaded to ${t.name}:\n${describePlan(p, t.name, backupFirst)}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
+        },
+      });
+    });
+  }
+
   tool('update_addons', {
     title: 'Update addons',
     description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar only; hash-verified and checked against platform + MC version). Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and one successful backup first.',
@@ -717,4 +755,30 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   }
 
   return registered;
+}
+
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Read a jar for upload_plugin. Only a bare *.jar name directly inside the upload folder (no separators, no
+ * links leading elsewhere), at most 64 MiB, whose SHA-256 equals the expected one.
+ */
+export function readLocalJar(dir: string, file: string, sha256: string): Uint8Array {
+  if (!/^[A-Za-z0-9][A-Za-z0-9 _.+()-]{0,127}\.jar$/i.test(file) || file.includes('..')) {
+    throw new GuardError('Refused: file must be a plain .jar file name inside the upload folder (no folders or "..").');
+  }
+  if (!/^[0-9a-f]{64}$/i.test(sha256)) throw new GuardError('Refused: sha256 must be 64 hex characters.');
+  let real: string;
+  try {
+    real = realpathSync(join(dir, file));
+  } catch {
+    throw new GuardError(`Refused: ${file} was not found in the upload folder.`);
+  }
+  if (dirname(real) !== realpathSync(dir)) throw new GuardError('Refused: the file resolves outside the upload folder.');
+  const st = statSync(real);
+  if (!st.isFile() || st.size > MAX_UPLOAD_BYTES) throw new GuardError(`Refused: ${file} is not a regular file of at most 64 MiB.`);
+  const bytes = new Uint8Array(readFileSync(real));
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== sha256.toLowerCase()) throw new GuardError(`Refused: the sha256 of ${file} (${actual}) does not match the one given.`);
+  return bytes;
 }

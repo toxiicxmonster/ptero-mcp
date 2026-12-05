@@ -78,6 +78,11 @@ matching update to the tests and this file.
    the sources its website essentialsx.net uses: stable releases from GitHub (`EssentialsX/Essentials`, digest verified when
    published) and, **only when `version: "dev"` is asked for**, the newest successful build on its Jenkins (`ci.ender.zone`).
    Jenkins publishes no hash, so dev installs are **UNVERIFIED** and the jar's plugin.yml name must match the module.
+   Approved by the owner on 2026-12-05: **`upload_plugin`** uploads an owner-supplied jar, registered only when the owner
+   sets `LOCAL_UPLOAD_DIR` (an absolute folder; never a tool argument). It reads only a bare `*.jar` name directly in
+   that folder (no separators or `..`; the real path must stay in the folder), at most 64 MiB, whose SHA-256 equals the
+   `sha256` argument, and which parses as a Paper/Bukkit plugin. Minecraft versions are not checked. It follows rule 5
+   (staging only when configured; live needs confirm and a backup; old jars to `disabled/`). Tests: `test/upload.test.ts`.
 7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted by a tool
    (the owner may ask for a one-off, audited cleanup).
 8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20).

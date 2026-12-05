@@ -26,6 +26,7 @@ export const SettingsSchema = z.object({
   allowInsecureHttp: z.boolean().optional(),
   allowReadServerProperties: z.boolean().optional().describe('Let read_file read server.properties (secrets redacted; never written)'),
   allowEditServerProperties: z.boolean().optional().describe('Let set_server_property change motd, max-players and other safe keys'),
+  localUploadDir: z.string().optional().describe('Absolute folder on this PC that upload_plugin may read plugin jars from'),
   updates: z
     .object({
       checkIntervalHours: z.number().min(0).max(168).optional().describe('0 = only on demand'),
@@ -78,6 +79,7 @@ export function mergedEnv(s: Settings, env: NodeJS.ProcessEnv = process.env): No
     ALLOW_INSECURE_HTTP: s.allowInsecureHttp === undefined ? undefined : String(s.allowInsecureHttp),
     ALLOW_EDIT_SERVER_PROPERTIES: s.allowEditServerProperties === undefined ? undefined : String(s.allowEditServerProperties),
     ALLOW_READ_SERVER_PROPERTIES: s.allowReadServerProperties === undefined ? undefined : String(s.allowReadServerProperties),
+    LOCAL_UPLOAD_DIR: s.localUploadDir,
   };
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(fromFile)) if (v !== undefined && v !== '') out[k] = v;
