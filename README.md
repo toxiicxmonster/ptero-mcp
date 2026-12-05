@@ -71,6 +71,9 @@ Write (only with `READ_ONLY=false`): `send_command`, `write_file`, `set_server_p
 `LOCAL_UPLOAD_DIR`: a plugin jar from that folder whose SHA-256 matches the hash you give, for plugins that are
 not on Modrinth/Hangar/SpigotMC or not listed for your Minecraft version).
 
+`backup_then_restart` always warns players first when anyone is online: a 30-second warning in chat, then a
+10-second countdown.
+
 Every attempted, previewed, refused, completed and failed change is logged to `audit.jsonl`.
 
 ## Development
