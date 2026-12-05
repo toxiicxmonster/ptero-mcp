@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { GuardError, safeJarName } from './guards.ts';
 import { COMPATIBLE_LOADERS, type Platform } from './platform.ts';
 
-export type Source = 'modrinth' | 'hangar' | 'geysermc' | 'spigotmc' | 'github' | 'essentialsx-ci';
+// 'local' is never resolved here: it marks an owner-supplied jar uploaded by upload_plugin (see install.ts).
+export type Source = 'modrinth' | 'hangar' | 'geysermc' | 'spigotmc' | 'github' | 'essentialsx-ci' | 'local';
 
 /** GeyserMC projects we may fetch from download.geysermc.org, and their Hangar slugs (used for MC-version metadata). */
 export const GEYSERMC_PROJECTS: Record<string, string> = { geyser: 'Geyser', floodgate: 'Floodgate' };
