@@ -50,6 +50,7 @@ export function dashboardPage(): string {
   <h1>ptero<span>-mcp</span></h1>
   <nav role="tablist">
     <button role="tab" data-tab="console" aria-selected="true">Console</button>
+    <button role="tab" data-tab="post" aria-selected="false">Post update</button>
     <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
   </nav>
   <div class="grow"></div>
@@ -72,6 +73,23 @@ export function dashboardPage(): string {
       <button class="primary" id="send">Send</button>
     </form>
     <div id="msg"></div>
+  </section>
+  <section id="tab-post" class="settings">
+    <form id="postform" autocomplete="off">
+      <fieldset><legend>Post an update to Discord</legend>
+        <label>Channel <select name="channel" id="postchannel">
+          <option value="dev">Staff / dev channel (technical notes are fine)</option>
+          <option value="public">Public updates channel (every player sees it)</option>
+        </select></label>
+        <div class="hint" id="posthint"></div>
+        <label>Message <textarea name="message" id="postmsg" rows="12" maxlength="8000" placeholder="**Update**&#10;• What changed for players"></textarea></label>
+        <div class="row">
+          <button class="primary" type="submit" id="postbtn">Post</button>
+          <span class="hint" id="postcount">0 / 8000</span>
+          <span id="poststate"></span>
+        </div>
+      </fieldset>
+    </form>
   </section>
   <section id="tab-settings" class="settings">
     <form id="setform" autocomplete="off">
@@ -98,8 +116,12 @@ export function dashboardPage(): string {
       </fieldset>
       <fieldset><legend>Updates</legend>
         <label>Check interval (hours, 0 = on demand) <input name="checkIntervalHours" type="number" min="0" max="168"></label>
-        <label>Discord webhook <input name="discordWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"></label>
+      </fieldset>
+      <fieldset><legend>Discord</legend>
+        <label>Staff / dev webhook <input name="discordWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"> <span class="hint">Private channel. Gets update-check reports and dev posts.</span></label>
         <div class="row hint"><span id="hookstate"></span><label class="check"><input type="checkbox" name="clearDiscordWebhook"> Remove saved webhook</label></div>
+        <label>Public updates webhook <input name="publicWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"> <span class="hint">Every player can read it. Only hand-written posts go here, never automatic reports.</span></label>
+        <div class="row hint"><span id="pubhookstate"></span><label class="check"><input type="checkbox" name="clearPublicWebhook"> Remove saved webhook</label></div>
       </fieldset>
       <fieldset><legend>Dashboard</legend>
         <label>Port (used next start) <input name="dashboardPort" type="number" min="1024" max="65535"></label>
@@ -179,10 +201,12 @@ export function dashboardPage(): string {
     $('setpath').textContent = 'Settings file: ' + s.path;
     for (const k of ['panelUrl', 'liveServerId', 'stagingServerId', 'maxWritesPerSession', 'backupPolicy', 'checkIntervalHours', 'dashboardPort']) f.elements[k].value = s[k];
     for (const k of ['readOnly', 'backupRotate', 'allowInsecureHttp', 'allowReadServerProperties', 'allowEditServerProperties']) f.elements[k].checked = !!s[k];
-    f.elements.clientKey.value = ''; f.elements.discordWebhook.value = '';
-    f.elements.clearClientKey.checked = false; f.elements.clearDiscordWebhook.checked = false;
+    f.elements.clientKey.value = ''; f.elements.discordWebhook.value = ''; f.elements.publicWebhook.value = '';
+    f.elements.clearClientKey.checked = false; f.elements.clearDiscordWebhook.checked = false; f.elements.clearPublicWebhook.checked = false;
     $('keystate').textContent = s.clientKeySet ? 'A key is saved.' : 'No key saved.';
     $('hookstate').textContent = s.discordWebhookSet ? 'A webhook is saved.' : 'No webhook saved.';
+    $('pubhookstate').textContent = s.publicWebhookSet ? 'A webhook is saved.' : 'No webhook saved.';
+    postHint();
     $('envnote').textContent = s.envOverrides.length ? 'Set by environment variables for this dashboard (they win over the file): ' + s.envOverrides.join(', ') : '';
   }
 
@@ -225,6 +249,25 @@ export function dashboardPage(): string {
       const r = await api('/api/test', {});
       $('setmsg').textContent = Object.entries(r.result).map(([n, v]) => n + ': ' + (v.ok ? 'OK (' + v.name + ')' : v.error)).join(' · ') || 'No servers configured.';
     } catch (e) { $('setmsg').textContent = e.message; }
+  });
+
+  function postHint() {
+    const ch = $('postchannel').value; const s = state && state.settings;
+    const set = s && (ch === 'public' ? s.publicWebhookSet : s.discordWebhookSet);
+    $('posthint').textContent = !set ? 'No webhook is saved for this channel yet (Settings → Discord).'
+      : ch === 'public' ? 'Public: write for players. No file paths, commands, configs, plugin internals or security details.' : 'Staff only.';
+    $('postbtn').disabled = !set;
+  }
+  $('postchannel').addEventListener('change', postHint);
+  $('postmsg').addEventListener('input', () => { $('postcount').textContent = $('postmsg').value.length + ' / 8000'; });
+  $('postform').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const channel = $('postchannel').value; const message = $('postmsg').value.trim();
+    if (!message) return;
+    if (channel === 'public' && !confirm('Post this to the PUBLIC channel? Every player will see it.')) return;
+    $('poststate').textContent = 'Posting…';
+    try { const r = await api('/api/post', { channel, message }); $('poststate').textContent = 'Posted (' + r.parts + ' message' + (r.parts === 1 ? '' : 's') + ').'; $('postmsg').value = ''; $('postcount').textContent = '0 / 8000'; }
+    catch (e) { $('poststate').textContent = e.message; }
   });
 
   load(true);

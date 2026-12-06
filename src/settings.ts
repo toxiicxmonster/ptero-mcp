@@ -32,7 +32,8 @@ export const SettingsSchema = z.object({
   updates: z
     .object({
       checkIntervalHours: z.number().min(0).max(168).optional().describe('0 = only on demand'),
-      discordWebhook: z.string().optional(),
+      discordWebhook: z.string().optional().describe('Staff/dev channel: update reports and post_update channel "dev"'),
+      publicWebhook: z.string().optional().describe('Public channel: only hand-written posts via post_update channel "public"; never automatic reports'),
       overrides: z.record(z.string(), OverrideSchema).optional().describe('Keyed by plugin/mod name or jar file name'),
     })
     .optional(),

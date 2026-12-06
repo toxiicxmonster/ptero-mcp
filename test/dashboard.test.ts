@@ -158,3 +158,32 @@ test('dashboard: console output streams over SSE, prompt noise stripped and the 
     await h.close();
   }
 });
+
+test('dashboard: public and staff webhooks are separate secrets; Post update sends to the chosen one and is audited', async () => {
+  const h = await setup({ readOnly: false });
+  try {
+    const dev = `${h.mock.url}/api/webhooks/1/dev-secret`;
+    const pub = `${h.mock.url}/api/webhooks/2/public-secret`;
+    // Nothing saved yet: posting is refused.
+    assert.match(await (await h.post('/api/post', { channel: 'public', message: 'hi' })).text(), /No public webhook/);
+    assert.equal((await h.post('/api/settings', { discordWebhook: dev, publicWebhook: pub })).status, 200);
+    const state = await (await h.req('/api/state')).text();
+    assert.ok(!state.includes('dev-secret') && !state.includes('public-secret'));
+    assert.match(state, /"publicWebhookSet":true/);
+    // The same URL for both is refused, so automatic reports can never land in the public channel.
+    assert.notEqual((await h.post('/api/settings', { publicWebhook: dev })).status, 200);
+
+    const r = await h.post('/api/post', { channel: 'public', message: 'Lamps are live!' });
+    assert.equal(r.status, 200, await r.clone().text());
+    assert.equal(h.mock.webhookCalls.length, 1);
+    assert.match(h.mock.webhookCalls[0]!.path, /\/2\//);
+    assert.equal(h.mock.webhookCalls[0]!.body.content, 'Lamps are live!');
+    assert.equal((await h.post('/api/post', { channel: 'dev', message: '   ' })).status, 400);
+    assert.ok(h.audit().some((e) => e.tool === 'dashboard_post' && e.outcome === 'completed' && e.serverId === 'public'));
+
+    assert.equal((await h.post('/api/settings', { clearPublicWebhook: true })).status, 200);
+    assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).updates.publicWebhook, undefined);
+  } finally {
+    await h.close();
+  }
+});

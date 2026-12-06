@@ -27,12 +27,27 @@ export function updateSummary(serverName: string, entries: UpdateEntry[]): strin
   return text;
 }
 
-export async function sendDiscord(webhook: string, content: string, opts: { allowHosts?: string[] } = {}): Promise<void> {
+/** Split text into Discord-sized messages (max 1900 chars), preferring line breaks. */
+export function splitMessage(text: string, max = 1900): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf(String.fromCharCode(10), max);
+    if (cut < max / 2) cut = max;
+    out.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+export async function sendDiscord(webhook: string, content: string, opts: { allowHosts?: string[]; username?: string | null } = {}): Promise<void> {
   const u = validateWebhook(webhook, opts.allowHosts);
   const res = await fetch(u, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, username: 'ptero-mcp', allowed_mentions: { parse: [] } }),
+    // username null: keep the name and avatar set on the webhook itself (used for the public channel).
+    body: JSON.stringify({ content, ...(opts.username === null ? {} : { username: opts.username ?? 'ptero-mcp' }), allowed_mentions: { parse: [] } }),
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`Discord webhook returned HTTP ${res.status}`);

@@ -60,6 +60,7 @@ export interface MockOptions {
 export async function startMockPanel(opts: MockOptions) {
   const requests: string[] = [];
   const webhooks: string[] = [];
+  const webhookCalls: { path: string; body: any }[] = [];
   const cdn =new Map<string, Uint8Array>();
   let base = '';
 
@@ -88,7 +89,9 @@ export async function startMockPanel(opts: MockOptions) {
       return send(res, 200, out);
     }
     if (p.startsWith('/api/webhooks/') && req.method === 'POST') {
-      webhooks.push(JSON.parse(new TextDecoder().decode(await body(req))).content);
+      const wb = JSON.parse(new TextDecoder().decode(await body(req)));
+      webhooks.push(wb.content);
+      webhookCalls.push({ path: p, body: wb });
       res.writeHead(204);
       return res.end();
     }
@@ -317,6 +320,7 @@ export async function startMockPanel(opts: MockOptions) {
     host: new URL(base).host,
     requests,
     webhooks,
+    webhookCalls,
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }

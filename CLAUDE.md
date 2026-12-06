@@ -22,7 +22,7 @@ Do not add frameworks or other dependencies.
   link or a SpigotMC resource link means auto; BuiltByBit/Polymart means manual and PAID; other SpigotMC links
   mean manual and maybe premium; no link falls back to an exact Modrinth match by jar hash.
 - `src/settings.ts`: settings file (`%APPDATA%\ptero-mcp\config.json` or `~/.config/ptero-mcp/config.json`,
-  or `$PTERO_MCP_CONFIG`). Environment variables override it. It holds the update overrides and the Discord webhook.
+  or `$PTERO_MCP_CONFIG`). Environment variables override it. It holds the update overrides and the Discord webhooks.
 - `src/notify.ts`: Discord webhook summaries.
 - `src/dashboard.ts`, `src/dashboard-page.ts`, `src/dashboard-main.ts`, `src/console-stream.ts`: the local web dashboard
   (`npm run dashboard`): settings form, live console (Wings websocket → SSE) and console input. It listens on 127.0.0.1
@@ -104,7 +104,11 @@ matching update to the tests and this file.
 11. **Write tools are registered only when `READ_ONLY=false`.** Destructive tool descriptions start with "DESTRUCTIVE".
 12. **`update_addons` follows rule 5** and installs only through `planInstall`, so rule 6 applies. Manual and paid
     addons are reported, never touched. BuiltByBit, Polymart and premium SpigotMC resources are never downloaded from.
-13. **The Discord webhook is a secret,** redacted like the API key. Only `https://discord.com/api/webhooks/...`
+13. **Discord webhooks are secrets,** redacted like the API key. There are two (owner, 2026-12-06): the staff/dev
+    `updates.discordWebhook` (update reports, `post_update` channel `dev`) and the public `updates.publicWebhook`
+    (only `post_update` channel `public` and the dashboard's Post update tab; **never automatic reports**; must differ
+    from the dev URL). `post_update` is a write tool (READ_ONLY=false only), previews without `confirm: true`, disables
+    mentions and is audited (`post_update` / `dashboard_post`). Tests: `test/discord-post.test.ts`, `test/dashboard.test.ts`. Only `https://discord.com/api/webhooks/...`
     URLs (and the discordapp, ptb and canary variants) are accepted.
 
 ## Working rules
