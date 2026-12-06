@@ -73,6 +73,13 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   const pingFn = deps.ping ?? realPing;
   const registered: string[] = [];
   const hasStaging = cfg.servers.staging !== undefined;
+  // Forced backups follow the owner's BACKUP_POLICY. sessionBackups remembers this session's backup per server.
+  const sessionBackups = new Map<ServerName, string>();
+  const backupRule = cfg.backupPolicy === 'off' ? 'no backup (the owner turned forced backups off)'
+    : cfg.backupPolicy === 'once-per-session' ? 'a successful backup first (one per server per MCP session, owner setting)'
+    : 'a successful backup first';
+  /** Would the next change on this server take a backup under the policy? */
+  const backupDue = (name: ServerName) => cfg.backupPolicy === 'every-change' || (cfg.backupPolicy === 'once-per-session' && !sessionBackups.has(name));
   const defaultServer: ServerName = hasStaging ? 'staging' : 'live';
   const platformCache = new Map<string, PlatformInfo>();
   const addonCache = new Map<string, AddonInfo>();
@@ -197,7 +204,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       if (name === 'live') throw new GuardError('Refused: addons are installed/removed on STAGING only. Test there, then use promote_file to copy a jar to live.');
       return { t: target('staging'), backupFirst: false };
     }
-    return { t: target('live'), backupFirst: true };
+    return { t: target('live'), backupFirst: backupDue('live') };
   }
 
   const backupName = (why: string) => `ptero-mcp ${why} ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
@@ -230,9 +237,26 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     return `Announced to ${online ?? 'an unknown number of'} player(s): 30-second warning, then a 10-second countdown.`;
   }
 
+  /** The forced backup before a change, as the owner's BACKUP_POLICY says. Throws (BackupError) if one is taken and fails. */
   async function backupStep(t: Target, why: string): Promise<string> {
+    if (cfg.backupPolicy === 'off') return 'Backup skipped: the owner turned forced backups off (BACKUP_POLICY=off).';
+    const earlier = cfg.backupPolicy === 'once-per-session' ? sessionBackups.get(t.name) : undefined;
+    if (earlier) return `Backup skipped: this session already took "${earlier}" (BACKUP_POLICY=once-per-session).`;
+    const rotated = cfg.backupRotate ? await rotateOldest(t) : '';
     const b = await t.panel.backupAndWait(backupName(why), deps.backup);
-    return `Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).`;
+    sessionBackups.set(t.name, b.name);
+    return `${rotated}Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).`;
+  }
+
+  /** BACKUP_ROTATE (owner opt-in): if the cap is full, delete the oldest unlocked, finished backup. Locked ones are never touched. */
+  async function rotateOldest(t: Target): Promise<string> {
+    const [d, list] = await Promise.all([t.panel.details(), t.panel.listBackups()]);
+    if (d.backupLimit === undefined || list.length < d.backupLimit) return '';
+    const oldest = list.filter((b) => !b.is_locked && b.completed_at).sort((a, b) => (a.created_at < b.created_at ? -1 : 1))[0];
+    if (!oldest) return '';
+    await t.panel.deleteBackup(oldest.uuid);
+    return `Backup cap full (${list.length}/${d.backupLimit}): deleted the oldest unlocked backup "${oldest.name}" (${oldest.created_at}) (BACKUP_ROTATE=true).
+`;
   }
 
   /** Update notices from the last boot's log, classified (auto via Modrinth/Hangar, or manual/paid). */
@@ -557,7 +581,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('install_addon', {
     title: 'Install addon',
-    description: 'DESTRUCTIVE (adds/replaces a jar). Download a plugin or mod from Modrinth, Hangar or SpigotMC (by project slug, or SpigotMC resource name/id), checked against the detected platform and Minecraft version and verified against the marketplace file hash (SpigotMC publishes no hash and no reliable version data: those installs are free resources only, must be a real plugin jar, and are labelled UNVERIFIED; premium resources are refused), then upload it to plugins/ or mods/. Older jars of the same addon are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
+    description: 'DESTRUCTIVE (adds/replaces a jar). Download a plugin or mod from Modrinth, Hangar or SpigotMC (by project slug, or SpigotMC resource name/id), checked against the detected platform and Minecraft version and verified against the marketplace file hash (SpigotMC publishes no hash and no reliable version data: those installs are free resources only, must be a real plugin jar, and are labelled UNVERIFIED; premium resources are refused), then upload it to plugins/ or mods/. Older jars of the same addon are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and ' + backupRule + '.',
     destructive: true,
   }, {
     project: z.string().describe('Modrinth or Hangar project slug, e.g. "luckperms"'),
@@ -578,7 +602,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
         const p = plan!;
         if (p.same) return `Already installed: ${p.same.file} (${p.same.version}). Nothing changed.`;
         const steps: string[] = [];
-        if (backupFirst) steps.push(await backupStep(t, 'before install'));
+        if (!hasStaging) steps.push(await backupStep(t, 'before install'));
         steps.push(...(await applyInstall(t.panel, p)));
         return `Installed on ${t.name}:\n${describePlan(p, t.name, backupFirst)}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
       },
@@ -592,7 +616,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     const uploadDir = cfg.localUploadDir;
     tool('upload_plugin', {
       title: 'Upload plugin jar',
-      description: `DESTRUCTIVE (adds/replaces a jar). Upload a Paper/Bukkit plugin jar from the owner's upload folder on this PC (${uploadDir}) to plugins/. Only a bare file name inside that folder is accepted, and the file's SHA-256 must match the sha256 argument (the hash its publisher lists). Minecraft versions are not checked. Older jars of the same plugin are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.`,
+      description: `DESTRUCTIVE (adds/replaces a jar). Upload a Paper/Bukkit plugin jar from the owner's upload folder on this PC (${uploadDir}) to plugins/. Only a bare file name inside that folder is accepted, and the file's SHA-256 must match the sha256 argument (the hash its publisher lists). Minecraft versions are not checked. Older jars of the same plugin are moved to disabled/, never deleted. With a staging server: STAGING ONLY. Without one: live, with confirm: true and ${backupRule}.`,
       destructive: true,
     }, {
       file: z.string().describe(`Jar file name inside ${uploadDir}, e.g. "MyPlugin-1.0.jar"`),
@@ -612,7 +636,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
           const p = plan!;
           if (p.same) return `Already installed: ${p.same.file} (${p.same.version}). Nothing changed.`;
           const steps: string[] = [];
-          if (backupFirst) steps.push(await backupStep(t, 'before upload'));
+          if (!hasStaging) steps.push(await backupStep(t, 'before upload'));
           steps.push(...(await applyInstall(t.panel, p)));
           return `Uploaded to ${t.name}:\n${describePlan(p, t.name, backupFirst)}\n\n${steps.join('\n')}\n\nRestart the server to load it.`;
         },
@@ -622,7 +646,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('update_addons', {
     title: 'Update addons',
-    description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar only; hash-verified and checked against platform + MC version). Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and one successful backup first.',
+    description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar only; hash-verified and checked against platform + MC version). Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and ' + backupRule + '.',
     destructive: true,
   }, {
     only: z.array(z.string()).optional().describe('Plugin/mod names to update; default: every auto-updatable one'),
@@ -660,7 +684,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
         const steps: string[] = [];
         const todo = plans.filter((p) => p.plan && !p.plan.same);
         if (todo.length === 0) return `Nothing to change on ${t.name}.\n${describe()}`;
-        if (backupFirst) steps.push(await backupStep(t, 'before updates'));
+        if (!hasStaging) steps.push(await backupStep(t, 'before updates'));
         for (const { entry, plan } of todo) {
           try {
             steps.push(...(await applyInstall(t.panel, plan!)));
@@ -675,7 +699,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('remove_addon', {
     title: 'Remove addon',
-    description: 'DESTRUCTIVE (disables a jar). Move a jar from plugins/ or mods/ into plugins/disabled/ or mods/disabled/ (never deleted). With a staging server: STAGING ONLY. Without one: live, with confirm: true and a successful backup first.',
+    description: 'DESTRUCTIVE (disables a jar). Move a jar from plugins/ or mods/ into plugins/disabled/ or mods/disabled/ (never deleted). With a staging server: STAGING ONLY. Without one: live, with confirm: true and ' + backupRule + '.',
     destructive: true,
   }, { filename: z.string().describe('e.g. "Essentials.jar" or "plugins/Essentials.jar"'), server: serverArg, confirm: confirmArg }, async ({ filename, server: s, confirm }) => {
     const { t, backupFirst } = addonTarget(s);
@@ -693,7 +717,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       preview: async () => `Would move ${jar!.dir}/${jar!.name} to ${jar!.dir}/disabled/ on LIVE${backupFirst ? ', after a successful full backup' : ''}.`,
       run: async () => {
         const steps: string[] = [];
-        if (backupFirst) steps.push(await backupStep(t, 'before remove'));
+        if (!hasStaging) steps.push(await backupStep(t, 'before remove'));
         steps.push(`Moved ${jar!.dir}/${jar!.name} → ${await disableJar(t.panel, jar!.dir, jar!.name)}`);
         return `${steps.join('\n')}\n\nRestart the server to unload it. To undo, move it back from disabled/.`;
       },
@@ -702,7 +726,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('backup_then_restart', {
     title: 'Backup then restart',
-    description: 'DESTRUCTIVE (restarts the server, kicks players). Create a backup, wait for it to finish successfully, then restart. Aborts without restarting if the backup fails, times out, or the backup cap is reached. When players are (or may be) online it always announces first: a 30-second warning, then a 10-second countdown in chat. 30s cooldown between power actions. Live needs confirm: true.',
+    description: 'DESTRUCTIVE (restarts the server, kicks players). Create a backup, wait for it to finish successfully, then restart (' + backupRule + '). Aborts without restarting if a backup it takes fails, times out, or hits the backup cap. When players are (or may be) online it always announces first: a 30-second warning, then a 10-second countdown in chat. 30s cooldown between power actions. Live needs confirm: true.',
     destructive: true,
   }, { server: serverArg, confirm: confirmArg }, async ({ server: s, confirm }) => {
     const t = target(s);
@@ -712,7 +736,10 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       preview: async () => {
         const [d, b, r] = await Promise.all([t.panel.details(), t.panel.listBackups(), t.panel.resources()]);
         const online = await onlinePlayers(t);
-        return `Would create a backup of LIVE (${b.length}/${d.backupLimit ?? '?'} backups used, disk ${formatBytes(r.disk_bytes ?? 0)}), wait for it to succeed, ${online === 0 ? 'then restart (no players online, so no announcement)' : `announce the restart (${online ?? 'unknown number of'} player(s) online: 30-second warning, then a 10-second countdown), then restart`}. Current state: ${r.state}.`;
+        const bk = backupDue(t.name)
+          ? `create a backup of ${t.name.toUpperCase()} (${b.length}/${d.backupLimit ?? '?'} backups used, disk ${formatBytes(r.disk_bytes ?? 0)}), wait for it to succeed,`
+          : `skip the backup (${cfg.backupPolicy === 'off' ? 'forced backups are off' : `this session already took "${sessionBackups.get(t.name)}"`}),`;
+        return `Would ${bk} ${online === 0 ? 'then restart (no players online, so no announcement)' : `announce the restart (${online ?? 'unknown number of'} player(s) online: 30-second warning, then a 10-second countdown), then restart`}. Current state: ${r.state}.`;
       },
       run: async () => {
         limits.checkPower();
@@ -734,7 +761,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   if (hasStaging) {
     tool('promote_file', {
       title: 'Promote file to live',
-      description: 'DESTRUCTIVE (changes LIVE). Copy one file from staging to live: a config file (same allowlist as write_file) or an addon jar in plugins/ or mods/. A full live backup is taken first and must succeed. For jars, older live jars of the same addon are moved to disabled/. Always needs confirm: true; the first call is a preview.',
+      description: 'DESTRUCTIVE (changes LIVE). Copy one file from staging to live: a config file (same allowlist as write_file) or an addon jar in plugins/ or mods/. Before it: ' + backupRule + '. For jars, older live jars of the same addon are moved to disabled/. Always needs confirm: true; the first call is a preview.',
       destructive: true,
     }, { path: z.string(), confirm: confirmArg }, async ({ path, confirm }) => {
       const st = target('staging');
@@ -761,7 +788,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
         },
         preview: async () => {
           const pl = plan!;
-          const head = `Would back up LIVE, then copy ${pl.p} from staging to live${pl.current ? ' (overwriting the live copy)' : ' (new file on live)'}.`;
+          const head = `Would ${backupDue('live') ? 'back up LIVE, then ' : ''}copy ${pl.p} from staging to live${pl.current ? ' (overwriting the live copy)' : ' (new file on live)'}.`;
           if (pl.jar) {
             return `${head}\nAddon: ${pl.info!.name} ${pl.info!.version}` + (pl.replaces.length ? `\nLive jars moved to disabled/: ${pl.replaces.map((r) => `${r.file} (${r.version})`).join(', ')}` : '');
           }

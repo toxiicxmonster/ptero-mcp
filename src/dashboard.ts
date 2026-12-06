@@ -13,7 +13,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { PteroClient } from './api.ts';
-import { ConfigError, loadConfig, type Config, type ServerName } from './config.ts';
+import { BACKUP_POLICIES, ConfigError, loadConfig, type Config, type ServerName } from './config.ts';
 import { ConsoleStream, type ConsoleEvent, type OpenSocket } from './console-stream.ts';
 import { dashboardPage } from './dashboard-page.ts';
 import { AuditLog, checkCommand, GuardError } from './guards.ts';
@@ -140,6 +140,8 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
       stagingServerId: s.stagingServerId ?? '',
       readOnly: s.readOnly ?? true,
       maxWritesPerSession: s.maxWritesPerSession ?? 20,
+      backupPolicy: s.backupPolicy ?? 'every-change',
+      backupRotate: s.backupRotate ?? false,
       allowInsecureHttp: s.allowInsecureHttp ?? false,
       allowReadServerProperties: s.allowReadServerProperties ?? false,
       allowEditServerProperties: s.allowEditServerProperties ?? false,
@@ -147,7 +149,7 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
       discordWebhookSet: !!s.updates?.discordWebhook,
       dashboardPort: s.dashboard?.port ?? 8765,
       // Environment variables win over the file; say which ones are set (names only).
-      envOverrides: ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID', 'STAGING_SERVER_ID', 'READ_ONLY', 'MAX_WRITES_PER_SESSION', 'ALLOW_INSECURE_HTTP', 'ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES']
+      envOverrides: ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID', 'STAGING_SERVER_ID', 'READ_ONLY', 'MAX_WRITES_PER_SESSION', 'BACKUP_POLICY', 'BACKUP_ROTATE', 'ALLOW_INSECURE_HTTP', 'ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES']
         .filter((k) => !!env[k]?.trim()),
     };
   }
@@ -184,6 +186,11 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     const mw = typeof body.maxWritesPerSession === 'string' ? body.maxWritesPerSession.trim() : body.maxWritesPerSession;
     next.maxWritesPerSession = typeof mw === 'string' && mw.toLowerCase() === 'unlimited' ? 'unlimited'
       : mw === '' || mw === undefined || mw === null ? current.maxWritesPerSession : Number(mw);
+    if (body.backupPolicy !== undefined) {
+      if (!(BACKUP_POLICIES as readonly unknown[]).includes(body.backupPolicy)) throw new GuardError(`Forced backups must be one of: ${BACKUP_POLICIES.join(', ')}.`);
+      next.backupPolicy = body.backupPolicy;
+    }
+    next.backupRotate = bool(body.backupRotate, current.backupRotate);
     next.allowInsecureHttp = bool(body.allowInsecureHttp, current.allowInsecureHttp);
     next.allowReadServerProperties = bool(body.allowReadServerProperties, current.allowReadServerProperties);
     next.allowEditServerProperties = bool(body.allowEditServerProperties, current.allowEditServerProperties);
