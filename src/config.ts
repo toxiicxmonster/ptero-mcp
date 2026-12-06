@@ -9,7 +9,7 @@ export interface Config {
   clientKey: string; // ptlc_...
   servers: { live: string; staging?: string }; // short server identifiers; staging is optional but recommended
   readOnly: boolean;
-  maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20
+  maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20; "unlimited" = Infinity (no cap)
   allowReadServerProperties: boolean; // ALLOW_READ_SERVER_PROPERTIES, default false (read-only, secrets redacted)
   allowEditServerProperties: boolean; // ALLOW_EDIT_SERVER_PROPERTIES, default false (set_server_property; implies read)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
@@ -67,10 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError('READ_ONLY must be "true" or "false" (default true).');
   }
 
-  const maxWrites = Number(env.MAX_WRITES_PER_SESSION?.trim() || 20);
-  if (!Number.isInteger(maxWrites) || maxWrites < 1 || maxWrites > 500) {
-    throw new ConfigError('MAX_WRITES_PER_SESSION must be a whole number from 1 to 500 (default 20).');
-  }
+  const maxWrites = parseMaxWrites(env.MAX_WRITES_PER_SESSION);
 
   const localUploadDir = env.LOCAL_UPLOAD_DIR?.trim() || undefined;
   if (localUploadDir && !isAbsolute(localUploadDir)) throw new ConfigError('LOCAL_UPLOAD_DIR must be an absolute folder path.');
@@ -86,4 +83,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
     localUploadDir,
   };
+}
+
+/** MAX_WRITES_PER_SESSION: a whole number from 1 to 500, or "unlimited" (no cap). Blank means the default, 20. */
+export function parseMaxWrites(raw: string | number | undefined): number {
+  const v = typeof raw === 'number' ? String(raw) : raw?.trim() ?? '';
+  if (v === '') return 20;
+  if (v.toLowerCase() === 'unlimited') return Infinity;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > 500) {
+    throw new ConfigError('MAX_WRITES_PER_SESSION must be a whole number from 1 to 500, or "unlimited" (default 20).');
+  }
+  return n;
 }

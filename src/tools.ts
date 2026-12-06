@@ -183,7 +183,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       limits.useWrite();
       const result = await op.run();
       audit.write({ ...base, outcome: 'completed', detail: result.slice(0, 500) });
-      return text(`${result}\n\n(writes used this session: ${limits.writesUsed}/${limits.maxWrites})`);
+      return text(`${result}\n\n(writes used this session: ${limits.usage})`);
     } catch (err) {
       const refused = err instanceof GuardError;
       audit.write({ ...base, outcome: refused ? 'refused' : 'failed', detail: errorText(err) });

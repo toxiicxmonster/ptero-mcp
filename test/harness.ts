@@ -16,7 +16,7 @@ import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number | 'unlimited'; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
