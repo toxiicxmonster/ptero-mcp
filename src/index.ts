@@ -39,5 +39,5 @@ const tools = registerTools(server, { cfg, api, market: new Marketplace(), audit
 await server.connect(new StdioServerTransport());
 process.stderr.write(
   `ptero-mcp ${VERSION} ready: ${cfg.readOnly ? 'READ-ONLY' : 'MAINTENANCE (write tools enabled)'}, ` +
-    `staging ${cfg.servers.staging ? 'configured' : 'not configured'}, ${tools.length} tools, audit log ${auditPath}\n`,
+    `staging ${cfg.servers.staging ? 'configured' : 'not configured'}, backups ${cfg.backupPolicy}, ${tools.length} tools, audit log ${auditPath}\n`,
 );

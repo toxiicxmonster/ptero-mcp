@@ -68,6 +68,13 @@ its next start; values passed with `claude mcp add -e ...` override the file.
 MCP server restarts. Set a number up to 500, or `unlimited` to remove the cap. Every other guardrail (confirm on live,
 backups before addon changes, the command blocklist, the audit log) still applies.
 
+**Forced backups** (`BACKUP_POLICY`): installs, uploads, updates, removals, restarts and promotions take a full panel
+backup first. `every-change` (default) backs up before each one; `once-per-session` backs up before the first change per
+server in each MCP session; `off` takes none. **Rotate when full** (`BACKUP_ROTATE=true`, default off) deletes the oldest
+unlocked backup when the panel's backup cap is full, so the forced backup can still run; locked backups are never deleted.
+Every result says whether a backup was taken, skipped or rotated. Note that Pterodactyl also rate-limits backups (by
+default 2 per 10 minutes).
+
 ## Tools
 
 Read-only: `server_status`, `detect_platform`, `tail_logs`, `diagnose_errors`, `list_addons`, `list_files`, `read_file`,

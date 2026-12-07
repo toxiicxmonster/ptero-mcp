@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { ConfigError } from './config.ts';
+import { BACKUP_POLICIES, ConfigError } from './config.ts';
 
 export const OverrideSchema = z.object({
   source: z.enum(['modrinth', 'hangar', 'spigotmc', 'manual', 'ignore']),
@@ -23,6 +23,8 @@ export const SettingsSchema = z.object({
   stagingServerId: z.string().optional(),
   readOnly: z.boolean().optional(),
   maxWritesPerSession: z.union([z.number().int().min(1).max(500), z.literal('unlimited')]).optional().describe('1-500, or "unlimited" for no cap'),
+  backupPolicy: z.enum(BACKUP_POLICIES).optional().describe('Forced backups: every-change (default), once-per-session or off'),
+  backupRotate: z.boolean().optional().describe('When the backup cap is full, delete the oldest unlocked backup before a forced backup'),
   allowInsecureHttp: z.boolean().optional(),
   allowReadServerProperties: z.boolean().optional().describe('Let read_file read server.properties (secrets redacted; never written)'),
   allowEditServerProperties: z.boolean().optional().describe('Let set_server_property change motd, max-players and other safe keys'),
@@ -76,6 +78,8 @@ export function mergedEnv(s: Settings, env: NodeJS.ProcessEnv = process.env): No
     STAGING_SERVER_ID: s.stagingServerId,
     READ_ONLY: s.readOnly === undefined ? undefined : String(s.readOnly),
     MAX_WRITES_PER_SESSION: s.maxWritesPerSession === undefined ? undefined : String(s.maxWritesPerSession),
+    BACKUP_POLICY: s.backupPolicy,
+    BACKUP_ROTATE: s.backupRotate === undefined ? undefined : String(s.backupRotate),
     ALLOW_INSECURE_HTTP: s.allowInsecureHttp === undefined ? undefined : String(s.allowInsecureHttp),
     ALLOW_EDIT_SERVER_PROPERTIES: s.allowEditServerProperties === undefined ? undefined : String(s.allowEditServerProperties),
     ALLOW_READ_SERVER_PROPERTIES: s.allowReadServerProperties === undefined ? undefined : String(s.allowReadServerProperties),

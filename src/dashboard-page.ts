@@ -86,6 +86,12 @@ export function dashboardPage(): string {
       <fieldset><legend>Guardrails</legend>
         <label class="check"><input type="checkbox" name="readOnly"> Read-only (no write tools for Claude; view-only console here)</label>
         <label>Max writes per MCP session <input name="maxWritesPerSession" placeholder="20" pattern="[0-9]{1,3}|[Uu]nlimited" title="A number from 1 to 500, or unlimited"> <span class="hint">1 to 500, or <code>unlimited</code> for no cap</span></label>
+        <label>Forced backups before changes <select name="backupPolicy">
+          <option value="every-change">Before every change (safest)</option>
+          <option value="once-per-session">Once per MCP session (first change only)</option>
+          <option value="off">Off (no forced backups)</option>
+        </select> <span class="hint">Installs, uploads, updates, removals, restarts and promotions. Panel backups still count against its cap and rate limit.</span></label>
+        <label class="check"><input type="checkbox" name="backupRotate"> When the backup cap is full, delete the oldest unlocked backup first (locked backups are kept)</label>
         <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
         <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
         <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>
@@ -171,8 +177,8 @@ export function dashboardPage(): string {
     if (!fillForm) return;
     const f = $('setform');
     $('setpath').textContent = 'Settings file: ' + s.path;
-    for (const k of ['panelUrl', 'liveServerId', 'stagingServerId', 'maxWritesPerSession', 'checkIntervalHours', 'dashboardPort']) f.elements[k].value = s[k];
-    for (const k of ['readOnly', 'allowInsecureHttp', 'allowReadServerProperties', 'allowEditServerProperties']) f.elements[k].checked = !!s[k];
+    for (const k of ['panelUrl', 'liveServerId', 'stagingServerId', 'maxWritesPerSession', 'backupPolicy', 'checkIntervalHours', 'dashboardPort']) f.elements[k].value = s[k];
+    for (const k of ['readOnly', 'backupRotate', 'allowInsecureHttp', 'allowReadServerProperties', 'allowEditServerProperties']) f.elements[k].checked = !!s[k];
     f.elements.clientKey.value = ''; f.elements.discordWebhook.value = '';
     f.elements.clearClientKey.checked = false; f.elements.clearDiscordWebhook.checked = false;
     $('keystate').textContent = s.clientKeySet ? 'A key is saved.' : 'No key saved.';

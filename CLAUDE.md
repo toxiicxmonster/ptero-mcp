@@ -59,8 +59,8 @@ matching update to the tests and this file.
    `whitelist off`, anything starting with `execute`, namespaced forms (`minecraft:stop`) and multi-line input.
 4. **Live needs `confirm: true`.** The first call without it returns a preview and changes nothing.
 5. **Addon installs and removals:** STAGING ONLY when a staging server is configured. Without staging they go
-   to live only with `confirm: true` and after a backup that succeeded. Jars are moved to `disabled/`,
-   never deleted.
+   to live only with `confirm: true` and after a backup that succeeded (subject to `BACKUP_POLICY`, rule 7). Jars are
+   moved to `disabled/`, never deleted.
 6. **Downloads come only from Modrinth or Hangar,** through their APIs. The download host must be on the CDN
    allowlist, the marketplace-reported hash must match, and the loader and MC version must match
    `detect_platform`. The one exception, approved by the owner on 2026-12-03: **Geyser and Floodgate only** may
@@ -84,7 +84,14 @@ matching update to the tests and this file.
    `sha256` argument, and which parses as a Paper/Bukkit plugin. Minecraft versions are not checked. It follows rule 5
    (staging only when configured; live needs confirm and a backup; old jars to `disabled/`). Tests: `test/upload.test.ts`.
 7. **`backup_then_restart` aborts** if the backup fails, times out or hits the cap. Backups are never deleted by a tool
-   (the owner may ask for a one-off, audited cleanup). **Restart announcement (owner rule, 2026-12-05):** before the
+   (the owner may ask for a one-off, audited cleanup). Approved by the owner on 2026-12-06: **`BACKUP_POLICY`** decides
+   when the forced backup (installs, uploads, updates, removals, restarts, promotions) runs: `every-change` (default),
+   `once-per-session` (the first change per server in an MCP session; a failed backup still aborts that change and the
+   next one tries again) or `off`. Also approved that day: **`BACKUP_ROTATE=true`** lets the forced backup delete the
+   oldest *unlocked, finished* backup when the cap is full (locked backups are never deleted); the deletion is named in
+   the tool result and so in the audit log. Both are owner settings (env, settings file or dashboard), never tool
+   arguments, and default to the old behaviour. Every result says whether a backup was taken or skipped and why.
+   Tests: `test/backup-policy.test.ts`. **Restart announcement (owner rule, 2026-12-05):** before the
    restart signal, if the server is running and players are online (or the count cannot be read), it always says a
    30-second warning in chat, then counts down from 10. Never add a way to skip it.
 8. **Power cooldown is 30s;** the per-session write cap is `MAX_WRITES_PER_SESSION` (default 20). Approved by the owner on

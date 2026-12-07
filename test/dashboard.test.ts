@@ -97,6 +97,12 @@ test('dashboard: settings never return secrets; blank keeps them; bad values are
     assert.notEqual((await h.post('/api/settings', { maxWritesPerSession: 'lots' })).status, 200);
     assert.notEqual((await h.post('/api/settings', { maxWritesPerSession: '501' })).status, 200);
     assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).maxWritesPerSession, 'unlimited', 'refused saves change nothing');
+    assert.equal((await h.post('/api/settings', { backupPolicy: 'once-per-session', backupRotate: true })).status, 200);
+    const bp = JSON.parse(readFileSync(h.settingsPath, 'utf8'));
+    assert.equal(bp.backupPolicy, 'once-per-session');
+    assert.equal(bp.backupRotate, true);
+    assert.notEqual((await h.post('/api/settings', { backupPolicy: 'sometimes' })).status, 200);
+    assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).backupPolicy, 'once-per-session', 'refused saves change nothing');
 
     assert.match(await (await h.post('/api/settings', { clientKey: 'not-a-key' })).text(), /ptlc_/);
     assert.match(await (await h.post('/api/settings', { discordWebhook: 'https://example.com/hook' })).text(), /discord\.com\/api\/webhooks/);

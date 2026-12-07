@@ -4,12 +4,18 @@ import { isAbsolute } from 'node:path';
 
 export type ServerName = 'live' | 'staging';
 
+/** When the forced backup before a change runs (owner setting; never a tool argument). */
+export const BACKUP_POLICIES = ['every-change', 'once-per-session', 'off'] as const;
+export type BackupPolicy = (typeof BACKUP_POLICIES)[number];
+
 export interface Config {
   panelUrl: string; // e.g. https://panel.example.com (no trailing slash)
   clientKey: string; // ptlc_...
   servers: { live: string; staging?: string }; // short server identifiers; staging is optional but recommended
   readOnly: boolean;
   maxWritesPerSession: number; // MAX_WRITES_PER_SESSION, default 20; "unlimited" = Infinity (no cap)
+  backupPolicy: BackupPolicy; // BACKUP_POLICY, default every-change (see BACKUP_POLICIES)
+  backupRotate: boolean; // BACKUP_ROTATE, default false: when the cap is full, delete the oldest unlocked backup first
   allowReadServerProperties: boolean; // ALLOW_READ_SERVER_PROPERTIES, default false (read-only, secrets redacted)
   allowEditServerProperties: boolean; // ALLOW_EDIT_SERVER_PROPERTIES, default false (set_server_property; implies read)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
@@ -68,6 +74,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   const maxWrites = parseMaxWrites(env.MAX_WRITES_PER_SESSION);
+  const backupPolicy = parseBackupPolicy(env.BACKUP_POLICY);
 
   const localUploadDir = env.LOCAL_UPLOAD_DIR?.trim() || undefined;
   if (localUploadDir && !isAbsolute(localUploadDir)) throw new ConfigError('LOCAL_UPLOAD_DIR must be an absolute folder path.');
@@ -78,11 +85,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     servers: staging ? { live, staging } : { live },
     readOnly: ro !== 'false',
     maxWritesPerSession: maxWrites,
+    backupPolicy,
+    backupRotate: env.BACKUP_ROTATE?.trim().toLowerCase() === 'true',
     allowEditServerProperties: env.ALLOW_EDIT_SERVER_PROPERTIES?.trim().toLowerCase() === 'true',
     allowReadServerProperties: ['ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES'].some((k) => env[k]?.trim().toLowerCase() === 'true'),
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
     localUploadDir,
   };
+}
+
+/**
+ * BACKUP_POLICY: when installs, uploads, updates, removals, restarts and promotions take their forced backup.
+ * every-change (default): before each one. once-per-session: before the first one per server in an MCP session.
+ * off: never (the owner's choice). Blank means the default.
+ */
+export function parseBackupPolicy(raw: string | undefined): BackupPolicy {
+  const v = raw?.trim().toLowerCase() ?? '';
+  if (v === '') return 'every-change';
+  if ((BACKUP_POLICIES as readonly string[]).includes(v)) return v as BackupPolicy;
+  throw new ConfigError(`BACKUP_POLICY must be one of: ${BACKUP_POLICIES.join(', ')} (default every-change).`);
 }
 
 /** MAX_WRITES_PER_SESSION: a whole number from 1 to 500, or "unlimited" (no cap). Blank means the default, 20. */

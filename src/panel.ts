@@ -208,6 +208,11 @@ export class Panel {
     return (r.data?.data ?? []).map(unwrap);
   }
 
+  /** Delete one backup. Only used by the owner's opt-in backup rotation (BACKUP_ROTATE), never by a tool directly. */
+  async deleteBackup(uuid: string): Promise<void> {
+    await this.api.request('DELETE', `${this.base}/backups/${encodeURIComponent(uuid)}`, { as: 'text' });
+  }
+
   async getBackup(uuid: string): Promise<Backup> {
     const r = await this.api.get(`${this.base}/backups/${encodeURIComponent(uuid)}`);
     return unwrap(r.data);

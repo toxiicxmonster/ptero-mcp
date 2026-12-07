@@ -23,6 +23,8 @@ export interface MockServer {
   state: string;
 }
 
+let backupSeq = 0;
+
 export function mockServer(name: string, egg: string, files: Record<string, string | Uint8Array>, startup: Record<string, string> = {}): MockServer {
   const m = new Map<string, Uint8Array>();
   for (const [p, v] of Object.entries(files)) m.set(p, typeof v === 'string' ? new TextEncoder().encode(v) : v);
@@ -279,11 +281,19 @@ export async function startMockPanel(opts: MockOptions) {
     if (sub === '/backups' && req.method === 'GET') return send(res, 200, { object: 'list', data: s.backups.map((b) => ({ object: 'backup', attributes: b })), meta: { backup_count: s.backups.length } });
     if (sub === '/backups' && req.method === 'POST') {
       if (s.backups.length >= s.backupLimit) return send(res, 400, { errors: [{ code: 'TooManyBackupsException', detail: 'limit reached' }] });
-      const b = { uuid: `b${s.backups.length + 1}`, name: JSON.parse(new TextDecoder().decode(await body(req))).name, is_successful: false, is_locked: false, checksum: null, bytes: 0, created_at: new Date().toISOString(), completed_at: null };
+      const b = { uuid: `b${++backupSeq}`, name: JSON.parse(new TextDecoder().decode(await body(req))).name, is_successful: false, is_locked: false, checksum: null, bytes: 0, created_at: new Date().toISOString(), completed_at: null };
       s.backups.push(b);
       return send(res, 200, { object: 'backup', attributes: b });
     }
     m = /^\/backups\/([^/]+)$/.exec(sub);
+    if (m && req.method === 'DELETE') {
+      const i = s.backups.findIndex((x) => x.uuid === m![1]);
+      if (i < 0) return send(res, 404, {});
+      if (s.backups[i]!.is_locked) return send(res, 400, { errors: [{ code: 'BackupLockedException', detail: 'locked' }] });
+      s.backups.splice(i, 1);
+      res.writeHead(204);
+      return res.end();
+    }
     if (m) {
       const b = s.backups.find((x) => x.uuid === m![1]);
       if (!b) return send(res, 404, {});
