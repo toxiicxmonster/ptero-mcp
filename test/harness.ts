@@ -16,7 +16,7 @@ import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number | 'unlimited'; overrides?: Record<string, Override>; webhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number; backupPolicy?: string; rotate?: boolean }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number | 'unlimited'; overrides?: Record<string, Override>; webhook?: boolean; publicWebhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number; backupPolicy?: string; rotate?: boolean }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
@@ -45,6 +45,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     consoleCollectMs: 10,
     overrides: opts.overrides,
     discordWebhook: opts.webhook ? `${mock.url}/api/webhooks/123/secret-webhook-token` : undefined,
+    publicWebhook: opts.publicWebhook ? `${mock.url}/api/webhooks/456/public-webhook-token` : undefined,
     discordAllowHosts: [mock.host],
   });
   const [a, b] = InMemoryTransport.createLinkedPair();

@@ -5,7 +5,7 @@
 //   sets an HttpOnly SameSite=Strict cookie. Every API call needs that cookie.
 // - The Host header must be 127.0.0.1/localhost on our port (blocks DNS rebinding). POSTs need a same-origin
 //   Origin (or none) and a JSON body (blocks cross-site form posts).
-// - The API key and the Discord webhook are never sent to the browser: the form shows only whether they are set.
+// - The API key and the Discord webhooks are never sent to the browser: the form shows only whether they are set.
 // - Console input goes through the same guardrails as send_command: checkCommand() (stop, restart, reload, op,
 //   deop, ban, whitelist off and execute are refused), READ_ONLY makes the console view-only, and every
 //   attempt is written to the audit log. Commands are typed by a person, so there is no confirm step or write cap.
@@ -17,7 +17,7 @@ import { BACKUP_POLICIES, ConfigError, loadConfig, type Config, type ServerName 
 import { ConsoleStream, type ConsoleEvent, type OpenSocket } from './console-stream.ts';
 import { dashboardPage } from './dashboard-page.ts';
 import { AuditLog, checkCommand, GuardError } from './guards.ts';
-import { validateWebhook } from './notify.ts';
+import { sendDiscord, splitMessage, validateWebhook } from './notify.ts';
 import { Panel } from './panel.ts';
 import { mergedEnv, readSettings, SettingsSchema, writeSettings, type Settings } from './settings.ts';
 
@@ -57,8 +57,8 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     try {
       const settings = readSettings(opts.settingsPath);
       const cfg = loadConfig(mergedEnv(settings, env));
-      const webhook = settings.updates?.discordWebhook;
-      const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, secrets: webhook ? [webhook] : [] });
+      const hooks = [settings.updates?.discordWebhook, settings.updates?.publicWebhook].filter((w): w is string => !!w);
+      const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, secrets: hooks });
       const audit = new AuditLog(cfg.auditLogPath ?? opts.defaultAuditPath, api.redact);
       const servers: Runtime['servers'] = {};
       for (const name of ['live', 'staging'] as const) {
@@ -147,6 +147,7 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
       allowEditServerProperties: s.allowEditServerProperties ?? false,
       checkIntervalHours: s.updates?.checkIntervalHours ?? 0,
       discordWebhookSet: !!s.updates?.discordWebhook,
+      publicWebhookSet: !!s.updates?.publicWebhook,
       dashboardPort: s.dashboard?.port ?? 8765,
       // Environment variables win over the file; say which ones are set (names only).
       envOverrides: ['PTERO_URL', 'PTERO_CLIENT_KEY', 'LIVE_SERVER_ID', 'STAGING_SERVER_ID', 'READ_ONLY', 'MAX_WRITES_PER_SESSION', 'BACKUP_POLICY', 'BACKUP_ROTATE', 'ALLOW_INSECURE_HTTP', 'ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES']
@@ -196,11 +197,16 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     next.allowEditServerProperties = bool(body.allowEditServerProperties, current.allowEditServerProperties);
     const updates = { ...(current.updates ?? {}) };
     updates.checkIntervalHours = num(body.checkIntervalHours, updates.checkIntervalHours);
-    if (str(body.discordWebhook)) {
-      validateWebhook(str(body.discordWebhook)!, opts.webhookAllowHosts);
-      updates.discordWebhook = str(body.discordWebhook);
+    // A saved webhook is locked: remove it (clear flag) before a different one can be saved.
+    for (const [key, clear] of [['discordWebhook', 'clearDiscordWebhook'], ['publicWebhook', 'clearPublicWebhook']] as const) {
+      if (body[clear] === true) delete updates[key];
+      const v = str(body[key]);
+      if (!v) continue;
+      validateWebhook(v, opts.webhookAllowHosts);
+      if (updates[key] && updates[key] !== v) throw new GuardError('A webhook is already loaded for that channel. Remove it first, then add the new one.');
+      updates[key] = v;
     }
-    if (body.clearDiscordWebhook === true) delete updates.discordWebhook;
+    if (updates.publicWebhook && updates.publicWebhook === updates.discordWebhook) throw new GuardError('The public and staff webhooks must be different, so automatic reports never reach the public channel.');
     next.updates = updates;
     const p = num(body.dashboardPort, current.dashboard?.port);
     next.dashboard = p === undefined ? current.dashboard : { ...(current.dashboard ?? {}), port: p };
@@ -215,6 +221,28 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     }
     writeSettings(parsed.data, opts.settingsPath);
     buildRuntime();
+  }
+
+  /** A person typed this post in the dashboard, so there is no confirm step; it is audited as dashboard_post. */
+  async function postUpdate(body: any): Promise<number> {
+    const channel = body.channel === 'public' ? 'public' : 'dev';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    if (!message) throw new GuardError('Write a message first.');
+    if (message.length > 8000) throw new GuardError('Messages are limited to 8000 characters.');
+    const s = readSettings(opts.settingsPath);
+    const hook = channel === 'public' ? s.updates?.publicWebhook : s.updates?.discordWebhook;
+    if (!hook) throw new GuardError(`No ${channel} webhook is saved (Settings → Discord).`);
+    const parts = splitMessage(message);
+    const base = { tool: 'dashboard_post', server: 'discord', serverId: channel, args: { channel, chars: message.length } };
+    runtime?.audit.write({ ...base, outcome: 'attempted' });
+    try {
+      for (const p of parts) await sendDiscord(hook, p, { allowHosts: opts.webhookAllowHosts, username: channel === 'public' ? null : 'ptero-mcp' });
+    } catch (err) {
+      runtime?.audit.write({ ...base, outcome: 'failed', detail: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
+    runtime?.audit.write({ ...base, outcome: 'completed', detail: `${parts.length} message(s)` });
+    return parts.length;
   }
 
   async function sendCommand(body: any): Promise<string> {
@@ -293,6 +321,7 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
         const body = await readJson(req);
         if (url.pathname === '/api/command') return send(res, 200, { ok: true, sent: await sendCommand(body) });
         if (url.pathname === '/api/settings') { await saveSettings(body); return send(res, 200, { ok: true, state: stateView() }); }
+        if (url.pathname === '/api/post') return send(res, 200, { ok: true, parts: await postUpdate(body) });
         if (url.pathname === '/api/test') return send(res, 200, { ok: true, result: await testConnection() });
       }
       return send(res, 404, { error: 'Not found.' });

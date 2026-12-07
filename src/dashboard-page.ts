@@ -50,6 +50,7 @@ export function dashboardPage(): string {
   <h1>ptero<span>-mcp</span></h1>
   <nav role="tablist">
     <button role="tab" data-tab="console" aria-selected="true">Console</button>
+    <button role="tab" data-tab="post" aria-selected="false">Post update</button>
     <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
   </nav>
   <div class="grow"></div>
@@ -73,6 +74,23 @@ export function dashboardPage(): string {
     </form>
     <div id="msg"></div>
   </section>
+  <section id="tab-post" class="settings">
+    <form id="postform" autocomplete="off">
+      <fieldset><legend>Post an update to Discord</legend>
+        <label>Channel <select name="channel" id="postchannel">
+          <option value="dev">Staff / dev channel (technical notes are fine)</option>
+          <option value="public">Public updates channel (every player sees it)</option>
+        </select></label>
+        <div class="hint" id="posthint"></div>
+        <label>Message <textarea name="message" id="postmsg" rows="12" maxlength="8000" placeholder="**Update**&#10;• What changed for players"></textarea></label>
+        <div class="row">
+          <button class="primary" type="submit" id="postbtn">Post</button>
+          <span class="hint" id="postcount">0 / 8000</span>
+          <span id="poststate"></span>
+        </div>
+      </fieldset>
+    </form>
+  </section>
   <section id="tab-settings" class="settings">
     <form id="setform" autocomplete="off">
       <div class="hint" id="setpath"></div>
@@ -86,20 +104,26 @@ export function dashboardPage(): string {
       <fieldset><legend>Guardrails</legend>
         <label class="check"><input type="checkbox" name="readOnly"> Read-only (no write tools for Claude; view-only console here)</label>
         <label>Max writes per MCP session <input name="maxWritesPerSession" placeholder="20" pattern="[0-9]{1,3}|[Uu]nlimited" title="A number from 1 to 500, or unlimited"> <span class="hint">1 to 500, or <code>unlimited</code> for no cap</span></label>
+        <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
+        <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
+        <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>
+      </fieldset>
+      <fieldset><legend>Backups</legend>
         <label>Forced backups before changes <select name="backupPolicy">
           <option value="every-change">Before every change (safest)</option>
           <option value="once-per-session">Once per MCP session (first change only)</option>
           <option value="off">Off (no forced backups)</option>
         </select> <span class="hint">Installs, uploads, updates, removals, restarts and promotions. Panel backups still count against its cap and rate limit.</span></label>
-        <label class="check"><input type="checkbox" name="backupRotate"> When the backup cap is full, delete the oldest unlocked backup first (locked backups are kept)</label>
-        <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
-        <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
-        <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>
+        <label class="check"><input type="checkbox" name="backupRotate"> <b>Delete the oldest backup when the cap is full</b>: lets Claude free a slot so the forced backup can run (locked backups are never deleted)</label>
       </fieldset>
       <fieldset><legend>Updates</legend>
         <label>Check interval (hours, 0 = on demand) <input name="checkIntervalHours" type="number" min="0" max="168"></label>
-        <label>Discord webhook <input name="discordWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"></label>
-        <div class="row hint"><span id="hookstate"></span><label class="check"><input type="checkbox" name="clearDiscordWebhook"> Remove saved webhook</label></div>
+      </fieldset>
+      <fieldset><legend>Discord</legend>
+        <label>Staff / dev webhook <input name="discordWebhook" type="password"> <span class="hint">Private channel. Gets update-check reports and dev posts.</span></label>
+        <div class="row hint"><span id="hookstate" class="pill"></span><button type="button" class="ghost" id="rm-discordWebhook" data-clear="clearDiscordWebhook">Remove</button></div>
+        <label>Public updates webhook <input name="publicWebhook" type="password"> <span class="hint">Every player can read it. Only hand-written posts go here, never automatic reports.</span></label>
+        <div class="row hint"><span id="pubhookstate" class="pill"></span><button type="button" class="ghost" id="rm-publicWebhook" data-clear="clearPublicWebhook">Remove</button></div>
       </fieldset>
       <fieldset><legend>Dashboard</legend>
         <label>Port (used next start) <input name="dashboardPort" type="number" min="1024" max="65535"></label>
@@ -179,10 +203,12 @@ export function dashboardPage(): string {
     $('setpath').textContent = 'Settings file: ' + s.path;
     for (const k of ['panelUrl', 'liveServerId', 'stagingServerId', 'maxWritesPerSession', 'backupPolicy', 'checkIntervalHours', 'dashboardPort']) f.elements[k].value = s[k];
     for (const k of ['readOnly', 'backupRotate', 'allowInsecureHttp', 'allowReadServerProperties', 'allowEditServerProperties']) f.elements[k].checked = !!s[k];
-    f.elements.clientKey.value = ''; f.elements.discordWebhook.value = '';
-    f.elements.clearClientKey.checked = false; f.elements.clearDiscordWebhook.checked = false;
+    f.elements.clientKey.value = '';
+    f.elements.clearClientKey.checked = false;
     $('keystate').textContent = s.clientKeySet ? 'A key is saved.' : 'No key saved.';
-    $('hookstate').textContent = s.discordWebhookSet ? 'A webhook is saved.' : 'No webhook saved.';
+    hookField(f.elements.discordWebhook, $('hookstate'), $('rm-discordWebhook'), s.discordWebhookSet);
+    hookField(f.elements.publicWebhook, $('pubhookstate'), $('rm-publicWebhook'), s.publicWebhookSet);
+    postHint();
     $('envnote').textContent = s.envOverrides.length ? 'Set by environment variables for this dashboard (they win over the file): ' + s.envOverrides.join(', ') : '';
   }
 
@@ -225,6 +251,39 @@ export function dashboardPage(): string {
       const r = await api('/api/test', {});
       $('setmsg').textContent = Object.entries(r.result).map(([n, v]) => n + ': ' + (v.ok ? 'OK (' + v.name + ')' : v.error)).join(' · ') || 'No servers configured.';
     } catch (e) { $('setmsg').textContent = e.message; }
+  });
+
+  // A saved webhook is locked: it shows as loaded and must be removed before a new one can be entered.
+  function hookField(input, stateEl, rmBtn, set) {
+    input.value = ''; input.disabled = !!set;
+    input.placeholder = set ? 'Loaded (hidden). Remove it to add a different one.' : 'https://discord.com/api/webhooks/…';
+    pill(stateEl, set ? 'Loaded' : 'Not set', set ? 'ok' : '');
+    rmBtn.style.display = set ? '' : 'none';
+  }
+  document.querySelectorAll('[data-clear]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Remove this saved webhook? You can then paste a new one.')) return;
+    $('setmsg').textContent = 'Removing…';
+    try { const r = await api('/api/settings', { [b.dataset.clear]: true }); state = r.state; render(true); connect(); $('setmsg').textContent = 'Webhook removed.'; }
+    catch (e) { $('setmsg').textContent = e.message; }
+  }));
+
+  function postHint() {
+    const ch = $('postchannel').value; const s = state && state.settings;
+    const set = s && (ch === 'public' ? s.publicWebhookSet : s.discordWebhookSet);
+    $('posthint').textContent = !set ? 'No webhook is saved for this channel yet (Settings → Discord).'
+      : ch === 'public' ? 'Public: write for players. No file paths, commands, configs, plugin internals or security details.' : 'Staff only.';
+    $('postbtn').disabled = !set;
+  }
+  $('postchannel').addEventListener('change', postHint);
+  $('postmsg').addEventListener('input', () => { $('postcount').textContent = $('postmsg').value.length + ' / 8000'; });
+  $('postform').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const channel = $('postchannel').value; const message = $('postmsg').value.trim();
+    if (!message) return;
+    if (channel === 'public' && !confirm('Post this to the PUBLIC channel? Every player will see it.')) return;
+    $('poststate').textContent = 'Posting…';
+    try { const r = await api('/api/post', { channel, message }); $('poststate').textContent = 'Posted (' + r.parts + ' message' + (r.parts === 1 ? '' : 's') + ').'; $('postmsg').value = ''; $('postcount').textContent = '0 / 8000'; }
+    catch (e) { $('poststate').textContent = e.message; }
   });
 
   load(true);

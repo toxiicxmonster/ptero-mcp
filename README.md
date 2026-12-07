@@ -60,9 +60,15 @@ On Windows you can double-click `Dashboard.bat` instead: it installs dependencie
 dashboard and opens it in your browser. Close its window to stop it.
 
 Open the link it prints (it carries a per-run access token). It listens on 127.0.0.1 only. The API key and Discord
-webhook are never shown; leave those fields blank to keep them. Console commands follow the same blocklist as
+webhooks are never shown; leave those fields blank to keep them. Console commands follow the same blocklist as
 `send_command`, are refused in read-only mode, and are written to the audit log. Claude Code picks up saved settings at
 its next start; values passed with `claude mcp add -e ...` override the file.
+
+**Discord** (Settings → Discord): two webhooks. The **staff / dev** webhook (`updates.discordWebhook`) gets
+`check_updates` reports and dev posts. The **public updates** webhook (`updates.publicWebhook`) only ever gets posts a
+person or Claude writes on purpose, never automatic reports; the two must be different URLs. The **Post update** tab
+sends a message to either channel (mentions disabled, long text split). With either webhook set and read-only off,
+Claude gets `post_update` (`channel: dev | public`, preview first, then `confirm: true`).
 
 **Max writes per MCP session** (`MAX_WRITES_PER_SESSION`, default 20) caps how many changes Claude can make before the
 MCP server restarts. Set a number up to 500, or `unlimited` to remove the cap. Every other guardrail (confirm on live,

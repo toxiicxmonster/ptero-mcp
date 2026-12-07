@@ -18,7 +18,7 @@ import {
 } from './guards.ts';
 import { applyInstall, describePlan, disableJar, planInstall, planLocalUpload, type InstallPlan } from './install.ts';
 import type { Marketplace } from './marketplace.ts';
-import { sendDiscord, updateSummary } from './notify.ts';
+import { sendDiscord, splitMessage, updateSummary } from './notify.ts';
 import { BackupError, Panel } from './panel.ts';
 import { COMPATIBLE_LOADERS, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
 import type { Override } from './settings.ts';
@@ -53,7 +53,8 @@ export interface Deps {
   announceStepMs?: number; // restart countdown tick, default 1000 (tests use less)
   consoleCollectMs?: number;
   overrides?: Record<string, Override>; // per-addon update overrides from the settings file
-  discordWebhook?: string;
+  discordWebhook?: string; // staff/dev channel
+  publicWebhook?: string; // public channel: post_update only, never automatic reports
   discordAllowHosts?: string[]; // tests only
 }
 
@@ -496,6 +497,42 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
   if (cfg.readOnly) return registered;
 
   // ---- write tools (READ_ONLY=false) -----------------------------------------------
+
+  if (deps.discordWebhook || deps.publicWebhook) {
+    tool('post_update', {
+      title: 'Post an update to Discord',
+      description: 'DESTRUCTIVE (outward-facing: posts to Discord). Post a hand-written update to one of the owner Discord webhooks: channel "dev" (staff only, technical notes are fine) or "public" (every player reads it: player-facing patch notes only; never file paths, commands, configs, plugin internals, security details or exploit how-tos). Mentions are disabled. Long text is split into several messages. Without confirm: true it only previews.',
+      destructive: true,
+    }, {
+      channel: z.enum(['dev', 'public']),
+      message: z.string().min(1).max(8000),
+      confirm: z.boolean().optional().describe('Required (true) to actually post. Without it you get a preview.'),
+    }, async ({ channel, message, confirm }) => {
+      const hook = channel === 'public' ? deps.publicWebhook : deps.discordWebhook;
+      const base = { tool: 'post_update', server: 'discord', serverId: channel, args: { channel, chars: message.length } };
+      if (!hook) throw new GuardError(`No ${channel} webhook is configured (dashboard Settings → Discord, or settings updates.${channel === 'public' ? 'publicWebhook' : 'discordWebhook'}).`);
+      const parts = splitMessage(message);
+      if (confirm !== true) {
+        audit.write({ ...base, outcome: 'preview' });
+        const where = channel === 'public' ? ' (every player can read it)' : ' (staff only)';
+        return text([
+          'PREVIEW ONLY. Nothing was posted.',
+          `Would post ${parts.length} message(s) to the ${channel.toUpperCase()} channel${where}:`,
+          parts.join('\n\n---\n\n'),
+          'To post, call post_update again with the same arguments and confirm: true.',
+        ].join('\n\n'));
+      }
+      audit.write({ ...base, outcome: 'attempted' });
+      try {
+        for (const part of parts) await sendDiscord(hook, part, { allowHosts: deps.discordAllowHosts, username: channel === 'public' ? null : 'ptero-mcp' });
+      } catch (err) {
+        audit.write({ ...base, outcome: 'failed', detail: errorText(err) });
+        throw err;
+      }
+      audit.write({ ...base, outcome: 'completed', detail: `${parts.length} message(s)` });
+      return text(`Posted ${parts.length} message(s) to the ${channel} channel.`);
+    });
+  }
 
   tool('send_command', {
     title: 'Send console command',

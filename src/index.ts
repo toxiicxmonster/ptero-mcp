@@ -27,14 +27,15 @@ try {
 }
 
 const discordWebhook = settings.updates?.discordWebhook;
-const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, secrets: discordWebhook ? [discordWebhook] : [] });
+const publicWebhook = settings.updates?.publicWebhook;
+const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, secrets: [discordWebhook, publicWebhook].filter((w): w is string => !!w) });
 // Default audit log: <repo>/audit.jsonl (this file runs from <repo>/dist/src/index.js).
 const auditPath = cfg.auditLogPath ?? fileURLToPath(new URL('../../audit.jsonl', import.meta.url));
 const audit = new AuditLog(auditPath, api.redact);
 const limits = new SessionLimits(cfg.maxWritesPerSession);
 
 const server = new McpServer({ name: 'ptero-mcp', version: VERSION });
-const tools = registerTools(server, { cfg, api, market: new Marketplace(), audit, limits, overrides: settings.updates?.overrides, discordWebhook });
+const tools = registerTools(server, { cfg, api, market: new Marketplace(), audit, limits, overrides: settings.updates?.overrides, discordWebhook, publicWebhook });
 
 await server.connect(new StdioServerTransport());
 process.stderr.write(
