@@ -197,16 +197,15 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     next.allowEditServerProperties = bool(body.allowEditServerProperties, current.allowEditServerProperties);
     const updates = { ...(current.updates ?? {}) };
     updates.checkIntervalHours = num(body.checkIntervalHours, updates.checkIntervalHours);
-    if (str(body.discordWebhook)) {
-      validateWebhook(str(body.discordWebhook)!, opts.webhookAllowHosts);
-      updates.discordWebhook = str(body.discordWebhook);
+    // A saved webhook is locked: remove it (clear flag) before a different one can be saved.
+    for (const [key, clear] of [['discordWebhook', 'clearDiscordWebhook'], ['publicWebhook', 'clearPublicWebhook']] as const) {
+      if (body[clear] === true) delete updates[key];
+      const v = str(body[key]);
+      if (!v) continue;
+      validateWebhook(v, opts.webhookAllowHosts);
+      if (updates[key] && updates[key] !== v) throw new GuardError('A webhook is already loaded for that channel. Remove it first, then add the new one.');
+      updates[key] = v;
     }
-    if (body.clearDiscordWebhook === true) delete updates.discordWebhook;
-    if (str(body.publicWebhook)) {
-      validateWebhook(str(body.publicWebhook)!, opts.webhookAllowHosts);
-      updates.publicWebhook = str(body.publicWebhook);
-    }
-    if (body.clearPublicWebhook === true) delete updates.publicWebhook;
     if (updates.publicWebhook && updates.publicWebhook === updates.discordWebhook) throw new GuardError('The public and staff webhooks must be different, so automatic reports never reach the public channel.');
     next.updates = updates;
     const p = num(body.dashboardPort, current.dashboard?.port);

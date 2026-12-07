@@ -187,3 +187,21 @@ test('dashboard: public and staff webhooks are separate secrets; Post update sen
     await h.close();
   }
 });
+
+test('dashboard: a loaded webhook must be removed before a different one is saved', async () => {
+  const h = await setup({ readOnly: false, updates: { discordWebhook: 'https://discord.com/api/webhooks/1/old-hook' } });
+  try {
+    const refused = await h.post('/api/settings', { discordWebhook: 'https://discord.com/api/webhooks/2/new-hook' });
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /Remove it first/);
+    assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).updates.discordWebhook, 'https://discord.com/api/webhooks/1/old-hook');
+    // Re-sending the same URL and saving other settings with the field blank both still work.
+    assert.equal((await h.post('/api/settings', { discordWebhook: 'https://discord.com/api/webhooks/1/old-hook' })).status, 200);
+    assert.equal((await h.post('/api/settings', { discordWebhook: '', readOnly: false })).status, 200);
+    assert.equal((await h.post('/api/settings', { clearDiscordWebhook: true })).status, 200);
+    assert.equal((await h.post('/api/settings', { discordWebhook: 'https://discord.com/api/webhooks/2/new-hook' })).status, 200);
+    assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).updates.discordWebhook, 'https://discord.com/api/webhooks/2/new-hook');
+  } finally {
+    await h.close();
+  }
+});

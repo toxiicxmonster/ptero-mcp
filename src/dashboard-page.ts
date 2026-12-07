@@ -104,24 +104,26 @@ export function dashboardPage(): string {
       <fieldset><legend>Guardrails</legend>
         <label class="check"><input type="checkbox" name="readOnly"> Read-only (no write tools for Claude; view-only console here)</label>
         <label>Max writes per MCP session <input name="maxWritesPerSession" placeholder="20" pattern="[0-9]{1,3}|[Uu]nlimited" title="A number from 1 to 500, or unlimited"> <span class="hint">1 to 500, or <code>unlimited</code> for no cap</span></label>
+        <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
+        <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
+        <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>
+      </fieldset>
+      <fieldset><legend>Backups</legend>
         <label>Forced backups before changes <select name="backupPolicy">
           <option value="every-change">Before every change (safest)</option>
           <option value="once-per-session">Once per MCP session (first change only)</option>
           <option value="off">Off (no forced backups)</option>
         </select> <span class="hint">Installs, uploads, updates, removals, restarts and promotions. Panel backups still count against its cap and rate limit.</span></label>
-        <label class="check"><input type="checkbox" name="backupRotate"> When the backup cap is full, delete the oldest unlocked backup first (locked backups are kept)</label>
-        <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
-        <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
-        <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>
+        <label class="check"><input type="checkbox" name="backupRotate"> <b>Delete the oldest backup when the cap is full</b>: lets Claude free a slot so the forced backup can run (locked backups are never deleted)</label>
       </fieldset>
       <fieldset><legend>Updates</legend>
         <label>Check interval (hours, 0 = on demand) <input name="checkIntervalHours" type="number" min="0" max="168"></label>
       </fieldset>
       <fieldset><legend>Discord</legend>
-        <label>Staff / dev webhook <input name="discordWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"> <span class="hint">Private channel. Gets update-check reports and dev posts.</span></label>
-        <div class="row hint"><span id="hookstate"></span><label class="check"><input type="checkbox" name="clearDiscordWebhook"> Remove saved webhook</label></div>
-        <label>Public updates webhook <input name="publicWebhook" type="password" placeholder="https://discord.com/api/webhooks/… (blank keeps the saved one)"> <span class="hint">Every player can read it. Only hand-written posts go here, never automatic reports.</span></label>
-        <div class="row hint"><span id="pubhookstate"></span><label class="check"><input type="checkbox" name="clearPublicWebhook"> Remove saved webhook</label></div>
+        <label>Staff / dev webhook <input name="discordWebhook" type="password"> <span class="hint">Private channel. Gets update-check reports and dev posts.</span></label>
+        <div class="row hint"><span id="hookstate" class="pill"></span><button type="button" class="ghost" id="rm-discordWebhook" data-clear="clearDiscordWebhook">Remove</button></div>
+        <label>Public updates webhook <input name="publicWebhook" type="password"> <span class="hint">Every player can read it. Only hand-written posts go here, never automatic reports.</span></label>
+        <div class="row hint"><span id="pubhookstate" class="pill"></span><button type="button" class="ghost" id="rm-publicWebhook" data-clear="clearPublicWebhook">Remove</button></div>
       </fieldset>
       <fieldset><legend>Dashboard</legend>
         <label>Port (used next start) <input name="dashboardPort" type="number" min="1024" max="65535"></label>
@@ -201,11 +203,11 @@ export function dashboardPage(): string {
     $('setpath').textContent = 'Settings file: ' + s.path;
     for (const k of ['panelUrl', 'liveServerId', 'stagingServerId', 'maxWritesPerSession', 'backupPolicy', 'checkIntervalHours', 'dashboardPort']) f.elements[k].value = s[k];
     for (const k of ['readOnly', 'backupRotate', 'allowInsecureHttp', 'allowReadServerProperties', 'allowEditServerProperties']) f.elements[k].checked = !!s[k];
-    f.elements.clientKey.value = ''; f.elements.discordWebhook.value = ''; f.elements.publicWebhook.value = '';
-    f.elements.clearClientKey.checked = false; f.elements.clearDiscordWebhook.checked = false; f.elements.clearPublicWebhook.checked = false;
+    f.elements.clientKey.value = '';
+    f.elements.clearClientKey.checked = false;
     $('keystate').textContent = s.clientKeySet ? 'A key is saved.' : 'No key saved.';
-    $('hookstate').textContent = s.discordWebhookSet ? 'A webhook is saved.' : 'No webhook saved.';
-    $('pubhookstate').textContent = s.publicWebhookSet ? 'A webhook is saved.' : 'No webhook saved.';
+    hookField(f.elements.discordWebhook, $('hookstate'), $('rm-discordWebhook'), s.discordWebhookSet);
+    hookField(f.elements.publicWebhook, $('pubhookstate'), $('rm-publicWebhook'), s.publicWebhookSet);
     postHint();
     $('envnote').textContent = s.envOverrides.length ? 'Set by environment variables for this dashboard (they win over the file): ' + s.envOverrides.join(', ') : '';
   }
@@ -250,6 +252,20 @@ export function dashboardPage(): string {
       $('setmsg').textContent = Object.entries(r.result).map(([n, v]) => n + ': ' + (v.ok ? 'OK (' + v.name + ')' : v.error)).join(' · ') || 'No servers configured.';
     } catch (e) { $('setmsg').textContent = e.message; }
   });
+
+  // A saved webhook is locked: it shows as loaded and must be removed before a new one can be entered.
+  function hookField(input, stateEl, rmBtn, set) {
+    input.value = ''; input.disabled = !!set;
+    input.placeholder = set ? 'Loaded (hidden). Remove it to add a different one.' : 'https://discord.com/api/webhooks/…';
+    pill(stateEl, set ? 'Loaded' : 'Not set', set ? 'ok' : '');
+    rmBtn.style.display = set ? '' : 'none';
+  }
+  document.querySelectorAll('[data-clear]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Remove this saved webhook? You can then paste a new one.')) return;
+    $('setmsg').textContent = 'Removing…';
+    try { const r = await api('/api/settings', { [b.dataset.clear]: true }); state = r.state; render(true); connect(); $('setmsg').textContent = 'Webhook removed.'; }
+    catch (e) { $('setmsg').textContent = e.message; }
+  }));
 
   function postHint() {
     const ch = $('postchannel').value; const s = state && state.settings;
