@@ -85,7 +85,7 @@ export function dashboardPage(): string {
       </fieldset>
       <fieldset><legend>Guardrails</legend>
         <label class="check"><input type="checkbox" name="readOnly"> Read-only (no write tools for Claude; view-only console here)</label>
-        <label>Max writes per MCP session <input name="maxWritesPerSession" type="number" min="1" max="500"></label>
+        <label>Max writes per MCP session <input name="maxWritesPerSession" placeholder="20" pattern="[0-9]{1,3}|[Uu]nlimited" title="A number from 1 to 500, or unlimited"> <span class="hint">1 to 500, or <code>unlimited</code> for no cap</span></label>
         <label class="check"><input type="checkbox" name="allowReadServerProperties"> Allow reading server.properties (secrets redacted)</label>
         <label class="check"><input type="checkbox" name="allowEditServerProperties"> Allow editing safe server.properties keys (MOTD, max-players…)</label>
         <label class="check"><input type="checkbox" name="allowInsecureHttp"> Allow plain http panel URL (private networks only)</label>

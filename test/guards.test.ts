@@ -82,6 +82,26 @@ test('power cooldown and write cap', () => {
   l.useWrite();
   l.useWrite();
   assert.throws(() => l.useWrite(), /write cap \(2\)/);
+  assert.equal(l.usage, '2/2');
+});
+
+test('write cap can be unlimited', () => {
+  const l = new SessionLimits(Infinity);
+  for (let i = 0; i < 1000; i++) l.useWrite();
+  assert.equal(l.writesUsed, 1000);
+  assert.equal(l.usage, '1000 (unlimited)');
+});
+
+test('MAX_WRITES_PER_SESSION: 1-500, "unlimited", default 20', () => {
+  const base = { PTERO_URL: 'https://panel.test', PTERO_CLIENT_KEY: 'ptlc_abcdefgh', LIVE_SERVER_ID: 'aaaa1111' };
+  assert.equal(loadConfig(base).maxWritesPerSession, 20);
+  assert.equal(loadConfig({ ...base, MAX_WRITES_PER_SESSION: ' ' }).maxWritesPerSession, 20);
+  assert.equal(loadConfig({ ...base, MAX_WRITES_PER_SESSION: '500' }).maxWritesPerSession, 500);
+  assert.equal(loadConfig({ ...base, MAX_WRITES_PER_SESSION: 'unlimited' }).maxWritesPerSession, Infinity);
+  assert.equal(loadConfig({ ...base, MAX_WRITES_PER_SESSION: ' Unlimited ' }).maxWritesPerSession, Infinity);
+  for (const bad of ['0', '501', '2.5', 'abc', 'infinity', '-1']) {
+    assert.throws(() => loadConfig({ ...base, MAX_WRITES_PER_SESSION: bad }), /1 to 500, or "unlimited"/, bad);
+  }
 });
 
 test('config fails fast and defaults to read-only', () => {

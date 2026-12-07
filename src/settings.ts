@@ -22,7 +22,7 @@ export const SettingsSchema = z.object({
   liveServerId: z.string().optional(),
   stagingServerId: z.string().optional(),
   readOnly: z.boolean().optional(),
-  maxWritesPerSession: z.number().int().min(1).max(500).optional(),
+  maxWritesPerSession: z.union([z.number().int().min(1).max(500), z.literal('unlimited')]).optional().describe('1-500, or "unlimited" for no cap'),
   allowInsecureHttp: z.boolean().optional(),
   allowReadServerProperties: z.boolean().optional().describe('Let read_file read server.properties (secrets redacted; never written)'),
   allowEditServerProperties: z.boolean().optional().describe('Let set_server_property change motd, max-players and other safe keys'),

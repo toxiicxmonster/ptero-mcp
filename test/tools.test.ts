@@ -56,6 +56,21 @@ test('confirm flow: live write without confirm is only a preview, with confirm i
   }
 });
 
+test('write cap "unlimited": writes keep going and replies say so', async () => {
+  const staging = paper('S');
+  const h = await setup({ maxWrites: 'unlimited', servers: { live0001: paper('L'), stag0001: staging } });
+  try {
+    for (let i = 1; i <= 25; i++) {
+      const r = await h.call('write_file', { path: 'bukkit.yml', content: `a: ${i}\n` });
+      assert.equal(r.isError, false, r.text);
+      if (i === 25) assert.match(r.text, /writes used this session: 25 \(unlimited\)/);
+    }
+    assert.equal(file(staging, '/bukkit.yml'), 'a: 25\n');
+  } finally {
+    await h.close();
+  }
+});
+
 test('guards through the tools: protected paths, blocklist, redaction, write cap', async () => {
   const staging = paper('S');
   const h = await setup({ maxWrites: 2, servers: { live0001: paper('L'), stag0001: staging } });

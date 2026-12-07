@@ -152,7 +152,7 @@ export class SessionLimits {
   /** Call before every mutation that actually executes. */
   useWrite(): void {
     if (this.writes >= this.maxWrites) {
-      throw new GuardError(`Refused: the per-session write cap (${this.maxWrites}) is reached. Restart the MCP server to reset it.`);
+      throw new GuardError(`Refused: the per-session write cap (${this.maxWrites}) is reached. Restart the MCP server to reset it, or raise MAX_WRITES_PER_SESSION (a number up to 500, or "unlimited").`);
     }
     this.writes++;
   }
@@ -171,6 +171,11 @@ export class SessionLimits {
 
   get writesUsed(): number {
     return this.writes;
+  }
+
+  /** "3/20", or "3 (unlimited)" when there is no cap. */
+  get usage(): string {
+    return Number.isFinite(this.maxWrites) ? `${this.writes}/${this.maxWrites}` : `${this.writes} (unlimited)`;
   }
 }
 

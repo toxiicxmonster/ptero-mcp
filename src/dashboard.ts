@@ -181,7 +181,9 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     if (str(body.liveServerId) !== undefined) next.liveServerId = str(body.liveServerId) || undefined;
     if (str(body.stagingServerId) !== undefined) next.stagingServerId = str(body.stagingServerId) || undefined;
     next.readOnly = bool(body.readOnly, current.readOnly);
-    next.maxWritesPerSession = num(body.maxWritesPerSession, current.maxWritesPerSession);
+    const mw = typeof body.maxWritesPerSession === 'string' ? body.maxWritesPerSession.trim() : body.maxWritesPerSession;
+    next.maxWritesPerSession = typeof mw === 'string' && mw.toLowerCase() === 'unlimited' ? 'unlimited'
+      : mw === '' || mw === undefined || mw === null ? current.maxWritesPerSession : Number(mw);
     next.allowInsecureHttp = bool(body.allowInsecureHttp, current.allowInsecureHttp);
     next.allowReadServerProperties = bool(body.allowReadServerProperties, current.allowReadServerProperties);
     next.allowEditServerProperties = bool(body.allowEditServerProperties, current.allowEditServerProperties);
