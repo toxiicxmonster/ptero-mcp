@@ -98,14 +98,20 @@ export function safeJarName(name: string): string {
 
 const BLOCKED_FIRST_WORDS = new Set(['stop', 'restart', 'reload', 'rl', 'op', 'deop', 'ban', 'ban-ip']);
 
-/** Throws for commands that are blocked. Returns the cleaned command (no leading slash). */
+/**
+ * Throws for commands that are blocked. Returns the cleaned command: no leading slash, except that WorldEdit's
+ * double-slash commands (`//pos1`) keep both slashes, because the server console strips one. The blocklist is
+ * always checked against the command with every leading slash removed, so `//stop` is refused like `stop`.
+ */
 export function checkCommand(input: string): string {
   if (typeof input !== 'string') throw new GuardError('Command must be a string.');
   if (/[\r\n\0]/.test(input)) throw new GuardError('Refused: commands must be a single line.');
-  const cmd = input.trim().replace(/^\/+/, '').replace(/\s+/g, ' ');
-  if (cmd === '') throw new GuardError('Command is empty.');
+  const trimmed = input.trim().replace(/\s+/g, ' ');
+  const bare = trimmed.replace(/^\/+/, '');
+  const cmd = trimmed.startsWith('//') && bare !== '' ? `//${bare}` : bare;
+  if (bare === '') throw new GuardError('Command is empty.');
   if (cmd.length > 256) throw new GuardError('Refused: command is longer than 256 characters.');
-  const words = cmd.toLowerCase().split(' ');
+  const words = bare.toLowerCase().split(' ');
   const first = words[0]!.replace(/^[a-z0-9_.-]+:/, ''); // minecraft:stop -> stop, essentials:ban -> ban
   const why = (c: string) => new GuardError(`Refused: "${c}" is blocked (stop, restart, reload, op, deop, ban, whitelist off and execute are never sent).`);
   if (BLOCKED_FIRST_WORDS.has(first)) throw why(first);

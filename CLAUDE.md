@@ -57,6 +57,8 @@ matching update to the tests and this file.
    and `purpur.yml`. Jars are never written by `write_file`.
 3. **Command blocklist** (`checkCommand`): `stop`, `restart`, `reload`/`rl`, `op`, `deop`, `ban`, `ban-ip`,
    `whitelist off`, anything starting with `execute`, namespaced forms (`minecraft:stop`) and multi-line input.
+   The blocklist checks the command with every leading slash removed; WorldEdit's `//` commands are then sent with both
+   slashes (the console strips one), so `//stop` is refused like `stop`.
 4. **Live needs `confirm: true`.** The first call without it returns a preview and changes nothing.
 5. **Addon installs and removals:** STAGING ONLY when a staging server is configured. Without staging they go
    to live only with `confirm: true` and after a backup that succeeded (subject to `BACKUP_POLICY`, rule 7). Jars are

@@ -55,6 +55,16 @@ test('command blocklist', () => {
   assert.equal(checkCommand('stopwatch start'), 'stopwatch start'); // only the exact word "stop" is blocked
 });
 
+test('WorldEdit double-slash commands keep both slashes; the blocklist still applies', () => {
+  assert.equal(checkCommand('//pos1 0,64,0'), '//pos1 0,64,0');
+  assert.equal(checkCommand('  //world   spawn '), '//world spawn');
+  assert.equal(checkCommand('///paste'), '//paste');
+  assert.equal(checkCommand('/say hi'), 'say hi'); // a single slash is still removed
+  for (const bad of ['//stop', '///restart', '//op Steve', '//execute as @a run kill @s', '//minecraft:stop', '//whitelist off', '//', '///']) {
+    refused(() => checkCommand(bad));
+  }
+});
+
 test('config secrets are redacted', () => {
   const yml = 'BotToken: "abc.def"\npassword: hunter2\nname: Server\n  api-key: k123\nwebhook-url: https://x\nempty-token: ""\n';
   const out = redactConfigSecrets(yml);
