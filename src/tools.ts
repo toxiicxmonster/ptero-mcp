@@ -22,7 +22,7 @@ import { sendDiscord, splitMessage, updateSummary } from './notify.ts';
 import { BackupError, Panel } from './panel.ts';
 import { COMPATIBLE_LOADERS, detectPlatform, ping as realPing, type PlatformInfo } from './platform.ts';
 import type { Override } from './settings.ts';
-import { classifyNotices, findBootLog, hashOnlyEntries, scanUpdateNotices, type UpdateEntry } from './updates.ts';
+import { classifyNotices, compareVersions, essentialsDevEntries, findBootLog, hashOnlyEntries, isPrerelease, scanUpdateNotices, type UpdateEntry } from './updates.ts';
 import { formatBytes, formatDuration, lineDiff, mapLimit, maskIps } from './util.ts';
 
 /** server.properties keys set_server_property may change, with a validator each. Nothing security-related. */
@@ -284,7 +284,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       }
     }
     const fromLog = classifyNotices(notices, addons, deps.overrides ?? {}, byHash);
-    const entries = [...fromLog, ...hashOnlyEntries(addons, byHash, fromLog, deps.overrides ?? {})];
+    const entries = essentialsDevEntries([...fromLog, ...hashOnlyEntries(addons, byHash, fromLog, deps.overrides ?? {})], addons);
     return { bootLog: boot.path, bootFound: boot.bootFound, entries, modrinthNote };
   }
 
@@ -683,7 +683,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('update_addons', {
     title: 'Update addons',
-    description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar only; hash-verified and checked against platform + MC version). Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and ' + backupRule + '.',
+    description: 'DESTRUCTIVE (replaces jars). Update the plugins/mods that check_updates marks as auto-updatable (from Modrinth or Hangar, hash-verified and checked against platform + MC version; EssentialsX dev builds from EssentialsX\'s own CI). An installed beta/snapshot updates to the newest build of any channel, and nothing is ever replaced by an older version. Old jars go to disabled/. Paid/manual ones are listed, never touched. With a staging server: STAGING ONLY. Without one: live, with confirm: true and ' + backupRule + '.',
     destructive: true,
   }, {
     only: z.array(z.string()).optional().describe('Plugin/mod names to update; default: every auto-updatable one'),
@@ -710,7 +710,13 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
         const existing = await listAddons(t);
         plans = await mapLimit(auto, 2, async (entry) => {
           try {
-            return { entry, plan: await planInstall(market, pf, existing, entry.project!, { source: entry.source }) };
+            const ci = entry.source === 'essentialsx-ci';
+            const plan = await planInstall(market, pf, existing, entry.project!, ci ? { version: 'dev' } : { source: entry.source, preferPre: isPrerelease(entry.installed) });
+            // never swap a build for an older one (a stable release older than the installed snapshot, say)
+            if (!plan.same && compareVersions(plan.info.version, entry.installed) < 0) {
+              return { entry, skipped: `the newest it found, ${plan.info.version}, is older than the installed ${entry.installed}` };
+            }
+            return { entry, plan };
           } catch (err) {
             return { entry, skipped: errorText(err) };
           }

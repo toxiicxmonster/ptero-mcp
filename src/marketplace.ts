@@ -99,7 +99,7 @@ export class Marketplace {
    * Find the newest (or the requested) version of `project` that runs on this platform and MC version.
    * Throws GuardError when the project exists but no version matches.
    */
-  async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: Source } = {}): Promise<ResolvedAddon> {
+  async resolve(project: string, platform: Platform, mcVersion: string | undefined, opts: { version?: string; source?: Source; preferPre?: boolean } = {}): Promise<ResolvedAddon> {
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(project)) throw new GuardError('Project must be a Modrinth/Hangar slug, a SpigotMC resource name or id (letters, digits, - _ .).');
     const loaders = COMPATIBLE_LOADERS[platform];
     if (loaders.length === 0) throw new GuardError(`Refused: the server platform is "${platform}", which cannot load plugins or mods.`);
@@ -135,7 +135,7 @@ export class Marketplace {
       }
       try {
         const r = source === 'spigotmc' ? await this.resolveSpigot(project, opts.version)
-          : source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version)
+          : source === 'modrinth' ? await this.resolveModrinth(project, loaders, mcVersion, opts.version, opts.preferPre)
           : source === 'hangar' ? await this.resolveHangar(project, mcVersion, opts.version)
           : source === 'github' ? await this.resolveGitHub(project.toLowerCase(), opts.version)
           : source === 'essentialsx-ci' ? await this.resolveEssentialsXCi(project.toLowerCase())
@@ -249,7 +249,7 @@ export class Marketplace {
     };
   }
 
-  private async resolveModrinth(slug: string, loaders: string[], mc: string, wanted?: string): Promise<ResolvedAddon | undefined> {
+  private async resolveModrinth(slug: string, loaders: string[], mc: string, wanted?: string, preferPre = false): Promise<ResolvedAddon | undefined> {
     const proj = await this.json(`${this.modrinthApi}/project/${encodeURIComponent(slug)}`);
     if (!proj) return undefined;
     // Ask Modrinth to filter (popular projects have thousands of versions); compatibility is re-checked below anyway.
@@ -258,7 +258,8 @@ export class Marketplace {
     const pick = (v: any) => !wanted || v.version_number === wanted || v.id === wanted || v.name === wanted;
     const compatible = filtered.filter(pick).filter((v) => (v.loaders ?? []).some((l: string) => loaders.includes(l)) && (v.game_versions ?? []).includes(mc));
     // Prefer stable releases; take a beta/alpha only when it was asked for by version or nothing stable fits.
-    const ok = compatible.find((v) => !v.version_type || v.version_type === 'release') ?? compatible[0];
+    // preferPre (an update of an installed beta/snapshot): the newest of any channel, so it is never swapped for an older release.
+    const ok = preferPre ? compatible[0] : compatible.find((v) => !v.version_type || v.version_type === 'release') ?? compatible[0];
     if (!ok) {
       // Only now fetch the unfiltered list, to explain the refusal.
       const candidates = ((await this.json(base)) ?? []).filter(pick);

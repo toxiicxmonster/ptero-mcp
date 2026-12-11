@@ -10,6 +10,7 @@ import { gunzipSync } from 'node:zlib';
 import type { AddonInfo } from './addons.ts';
 import type { Panel } from './panel.ts';
 import type { Override } from './settings.ts';
+import { GITHUB_PROJECTS } from './marketplace.ts';
 import { maskIps } from './util.ts';
 
 export interface UpdateNotice {
@@ -27,7 +28,7 @@ export interface UpdateEntry {
   versionsMentioned: string[];
   url?: string;
   update: 'auto' | 'manual' | 'ignored';
-  source?: 'modrinth' | 'hangar' | 'spigotmc';
+  source?: 'modrinth' | 'hangar' | 'spigotmc' | 'essentialsx-ci';
   project?: string;
   paid?: boolean | 'maybe';
   how: string; // one line for humans
@@ -230,4 +231,61 @@ export async function findBootLog(panel: Panel, uptimeMs: number, now = Date.now
     if (section !== undefined) return { path: `logs/${name}`, text: `${section}\n${latest}`, bootFound: true };
   }
   return { path: 'logs/latest.log', text: latest, bootFound: false };
+}
+
+// ---- versions -----------------------------------------------------------------------
+
+/** A beta, snapshot, dev, alpha or release-candidate build. */
+export function isPrerelease(v: string | undefined): boolean {
+  return !!v && /(?:snapshot|alpha|beta|\bpre|\brc\d*\b|-dev\b|\+dev|dev\+|-b\d+|nightly)/i.test(v);
+}
+
+/**
+ * Compare two version strings: negative if a is older, positive if newer, 0 if equal or not comparable. The leading
+ * dotted numbers decide; on a tie a release beats a prerelease, and two prereleases compare by the numbers after
+ * (build numbers: SNAPSHOT-558 < SNAPSHOT-559, dev+28 < dev+29).
+ */
+export function compareVersions(a: string | undefined, b: string | undefined): number {
+  const lead = (v: string) => /^v?(\d+(?:\.\d+)*)/i.exec(v.trim())?.[1];
+  if (!a || !b) return 0;
+  const la = lead(a), lb = lead(b);
+  if (!la || !lb) return 0;
+  const na = la.split('.').map(Number), nb = lb.split('.').map(Number);
+  for (let i = 0; i < Math.max(na.length, nb.length); i++) {
+    const d = (na[i] ?? 0) - (nb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  const pa = isPrerelease(a), pb = isPrerelease(b);
+  if (pa !== pb) return pa ? -1 : 1;
+  const rest = (v: string) => (v.trim().slice(lead(v)!.length + (/^v/i.test(v.trim()) ? 1 : 0)).match(/\d+/g) ?? []).map(Number);
+  const ra = rest(a), rb = rest(b);
+  for (let i = 0; i < Math.max(ra.length, rb.length); i++) {
+    const d = (ra[i] ?? 0) - (rb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/**
+ * EssentialsX dev builds (owner-approved source: essentialsx.net's dev builds, built on EssentialsX's own CI). When
+ * Essentials reports it is out of date and the installed jars are dev builds, every installed EssentialsX module
+ * becomes auto-updatable from that CI (they ship together, so they update together).
+ */
+export function essentialsDevEntries(entries: UpdateEntry[], addons: AddonInfo[]): UpdateEntry[] {
+  const modules = Object.entries(GITHUB_PROJECTS).filter(([, p]) => p.ci);
+  const moduleOf = (a: AddonInfo | undefined) => a ? modules.find(([, p]) => p.plugin.toLowerCase() === a.name.toLowerCase()) : undefined;
+  const flagged = entries.some((e) => e.update === 'manual' && e.installed && /-dev\b|dev\+/i.test(e.installed) && moduleOf(addons.find((a) => a.file === e.file)));
+  if (!flagged) return entries;
+  const out = entries.filter((e) => !(e.update === 'manual' && moduleOf(addons.find((a) => a.file === e.file))));
+  for (const a of addons) {
+    const m = moduleOf(a);
+    if (!m || !/-dev\b|dev\+/i.test(a.version ?? '')) continue;
+    const prior = entries.find((e) => e.file === a.file);
+    out.push({
+      name: a.name, file: a.file, installed: a.version, message: prior?.message ?? 'EssentialsX module: updated together with Essentials.',
+      versionsMentioned: prior?.versionsMentioned ?? [], update: 'auto', source: 'essentialsx-ci', project: m[0],
+      how: 'Auto-update to the newest EssentialsX dev build (essentialsx.net dev builds, from EssentialsX\'s own CI).',
+    });
+  }
+  return out;
 }

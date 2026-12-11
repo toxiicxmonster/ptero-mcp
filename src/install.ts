@@ -24,7 +24,7 @@ export async function planInstall(
   platform: PlatformInfo,
   existingByDir: { plugins?: AddonInfo[]; mods?: AddonInfo[] },
   project: string,
-  opts: { version?: string; source?: Source } = {},
+  opts: { version?: string; source?: Source; preferPre?: boolean } = {},
 ): Promise<InstallPlan> {
   const dir = addonDirFor(platform.platform);
   if (!dir) throw new GuardError(`Refused: detected platform is "${platform.platform}", which has no plugins/ or mods/ folder to install into.`);
