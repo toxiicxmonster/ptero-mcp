@@ -83,7 +83,7 @@ default 2 per 10 minutes).
 
 ## Tools
 
-Read-only: `server_status`, `detect_platform`, `tail_logs`, `diagnose_errors`, `list_addons`, `list_files`, `read_file`,
+Read-only: `server_status`, `list_backups`, `detect_platform`, `tail_logs`, `diagnose_errors`, `list_addons`, `list_files`, `read_file`,
 `check_updates`, `diff_staging_vs_live` (with staging).
 
 Write (only with `READ_ONLY=false`): `send_command`, `write_file`, `set_server_property`, `install_addon`,

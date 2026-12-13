@@ -5,9 +5,12 @@
 
 export class PteroError extends Error {
   readonly status: number | undefined;
-  constructor(message: string, status?: number) {
+  /** True when no HTTP answer came back at all (network error or timeout). */
+  readonly network: boolean;
+  constructor(message: string, status?: number, network = false) {
     super(message);
     this.status = status;
+    this.network = network;
   }
 }
 
@@ -26,6 +29,8 @@ export interface RequestOptions {
   body?: unknown; // objects are sent as JSON; strings/bytes are sent raw
   as?: BodyKind; // how to read the response (default json)
   throwOnError?: boolean; // default true
+  retries?: number; // override the client's retry count for this request (0 = never retry)
+  timeoutMs?: number; // override the timeout for this request (covers reading the body too)
 }
 
 export interface ClientOptions {
@@ -107,33 +112,34 @@ export class PteroClient {
       headers['Content-Type'] = 'application/json';
     }
 
+    const retries = opts.retries ?? this.retries;
     for (let attempt = 0; ; attempt++) {
       const started = Date.now();
       // Signed Wings transfers (jar downloads/uploads) get a longer timeout; it covers reading the body too.
-      const timeoutMs = withAuth ? this.timeoutMs : this.timeoutMs * 6;
+      const timeoutMs = opts.timeoutMs ?? (withAuth ? this.timeoutMs : this.timeoutMs * 6);
       let res: Response;
       let data: unknown;
       try {
         res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
         const retryable = res.status === 429 || (res.status >= 500 && idempotent);
-        if (retryable && attempt < this.retries) {
+        if (retryable && attempt < retries) {
           const retryAfter = Number(res.headers.get('retry-after'));
           const delay = retryAfter > 0 ? Math.min(retryAfter * 1000, 30_000) : this.backoff(attempt);
           await res.body?.cancel();
-          this.log(`[api] ${label} -> ${res.status}; retry ${attempt + 1}/${this.retries} in ${delay}ms`);
+          this.log(`[api] ${label} -> ${res.status}; retry ${attempt + 1}/${retries} in ${delay}ms`);
           await sleep(delay);
           continue;
         }
         data = await readBody(res, res.ok ? (opts.as ?? 'json') : 'json');
       } catch (err) {
         const reason = err instanceof Error ? (err.name === 'TimeoutError' ? `timed out after ${timeoutMs}ms` : err.message) : String(err);
-        if (idempotent && attempt < this.retries) {
+        if (idempotent && attempt < retries) {
           const delay = this.backoff(attempt);
-          this.log(`[api] ${label} ${reason}; retry ${attempt + 1}/${this.retries} in ${delay}ms`);
+          this.log(`[api] ${label} ${reason}; retry ${attempt + 1}/${retries} in ${delay}ms`);
           await sleep(delay);
           continue;
         }
-        throw new PteroError(this.redact(`${label} failed: ${reason}`));
+        throw new PteroError(this.redact(`${label} failed: ${reason}`), undefined, true);
       }
 
       const ms = Date.now() - started;

@@ -20,6 +20,8 @@ export interface Backup {
   bytes: number;
   created_at: string;
   completed_at: string | null;
+  /** Set by backupAndWait when some status polls failed (network/5xx) before the backup was seen finished. */
+  pollErrors?: number;
 }
 
 export interface ServerDetails {
@@ -132,22 +134,37 @@ export class Panel {
    * Read a file's bytes. The contents endpoint is capped at the panel's file-editor size
    * (400 FileSizeTooLargeException), so larger files (big plugin jars) go through the signed Wings download.
    */
-  async readBytes(path: string): Promise<Uint8Array> {
+  async readBytes(path: string, sizeHint?: number): Promise<Uint8Array> {
     try {
       const r = await this.api.get<Uint8Array>(`${this.base}/files/contents`, { file: path }, 'bytes');
       return r.data;
     } catch (err) {
       if (!(err instanceof PteroError && err.status === 400 && /FileSizeTooLarge/i.test(err.message))) throw err;
-      return this.download(path);
+      return this.download(path, sizeHint);
     }
   }
 
-  /** Download through the signed Wings URL (no size cap; the API key is not sent to Wings). */
-  async download(path: string): Promise<Uint8Array> {
-    const r = await this.api.get(`${this.base}/files/download`, { file: path });
-    const url: string | undefined = r.data?.attributes?.url;
-    if (!url) throw new Error('Panel did not return a download URL.');
-    return (await this.api.signed<Uint8Array>('GET', url, { as: 'bytes' })).data;
+  /**
+   * Download through the signed Wings URL (no size cap; the API key is not sent to Wings).
+   * A signed URL works once: Wings answers 404 to a second use, even if the first transfer was cut off. So the
+   * transfer itself is never retried on the same URL; each attempt asks the panel for a fresh one. The timeout
+   * grows with the file size (sizeHint, from the folder listing), because Wings can be slow (~1 MB/s seen live).
+   */
+  async download(path: string, sizeHint?: number): Promise<Uint8Array> {
+    const attempts = 3;
+    const timeoutMs = Math.max(120_000, Math.ceil((sizeHint ?? 0) / 250_000) * 1000 + 60_000);
+    for (let attempt = 1; ; attempt++) {
+      const r = await this.api.get(`${this.base}/files/download`, { file: path });
+      const url: string | undefined = r.data?.attributes?.url;
+      if (!url) throw new Error('Panel did not return a download URL.');
+      try {
+        return (await this.api.signed<Uint8Array>('GET', url, { as: 'bytes', retries: 0, timeoutMs })).data;
+      } catch (err) {
+        const retryable = err instanceof PteroError && (err.network || (err.status ?? 0) >= 500);
+        if (!retryable || attempt >= attempts) throw err;
+        await sleep(1000 * attempt);
+      }
+    }
   }
 
   async readText(path: string): Promise<string> {
@@ -234,13 +251,28 @@ export class Panel {
     }
     const created = unwrap<Backup>((await this.api.request('POST', `${this.base}/backups`, { body: { name } })).data);
     const deadline = Date.now() + timeoutMs;
+    // The backup keeps running on the panel whatever happens to this connection, so a poll that fails with a
+    // network error or a 5xx is not the end: keep polling until the deadline and report how many polls failed.
+    let pollErrors = 0;
+    let lastError = '';
     for (;;) {
-      const b = await this.getBackup(created.uuid);
-      if (b.completed_at) {
-        if (!b.is_successful) throw new BackupError(`Backup "${b.name}" (${b.uuid}) failed.`);
-        return b;
+      let b: Backup | undefined;
+      try {
+        b = await this.getBackup(created.uuid);
+      } catch (err) {
+        const transient = err instanceof PteroError && (err.network || (err.status ?? 0) >= 500);
+        if (!transient) throw err;
+        pollErrors++;
+        lastError = err.message;
       }
-      if (Date.now() > deadline) throw new BackupError(`Backup "${b.name}" did not finish within ${Math.round(timeoutMs / 60_000)} min.`);
+      if (b?.completed_at) {
+        if (!b.is_successful) throw new BackupError(`Backup "${b.name}" (${b.uuid}) failed.`);
+        return pollErrors ? { ...b, pollErrors } : b;
+      }
+      if (Date.now() > deadline) {
+        const why = b ? '' : ` The panel could not be reached for the last poll(s) (${pollErrors} failed; last: ${lastError}); check the panel: the backup may still finish.`;
+        throw new BackupError(`Backup "${b?.name ?? name}" did not finish within ${Math.round(timeoutMs / 60_000)} min.${why}`);
+      }
       await sleep(pollMs);
     }
   }

@@ -1,13 +1,14 @@
 # TODO
 
-Open issues found while using ptero-mcp on a real server (2026-12-08).
+Open issues found while using ptero-mcp on a real server.
 
-- **`upload_plugin` fails validation with `GET /download/file 404`** while it reads the installed jars to compare
-  against. Likely cause, not yet confirmed: jar names with spaces (e.g. `Some Plugin v1.2.jar`) are not encoded the
-  way the panel expects in the `file` query. Reproduce against the mock panel with a spaced jar name, fix, add a test.
-- **Backup polling gives up on a transient network error.** `backupAndWait` throws on the first failed
-  `GET /backups/<uuid>` (`fetch failed`) even though the backup keeps running on the panel. Retry network errors
-  (not only 5xx) while polling, and say so in the result.
-- **A full backup cap blocks every change** with "Backup cap reached". Consider a read-only `list_backups` tool
-  and showing `used/limit` in `server_status`, so the owner sees it coming. Deleting stays owner-only
-  (`BACKUP_ROTATE` or a one-off they approve).
+All three issues from 2026-12-08 were fixed on 2026-12-12 (branch fix-open-issues):
+- `upload_plugin` / `list_addons` failing with `GET /download/file 404`. The cause was not spaces in jar names.
+  Wings signed download URLs are **single-use**. A slow transfer (Geyser, 53 MB, took 62 s live; four ran in parallel)
+  hit the 120 s timeout, and the client retried the *same* URL, which Wings answers with 404. Now every attempt
+  asks the panel for a fresh URL, the timeout grows with the file size, and one unreadable jar is reported
+  (`error`) instead of failing the whole listing.
+- Backup polling now rides out network errors and 5xx until the deadline and says how many polls failed.
+- `list_backups` (read-only) and `server_status.backups` show `used / limit` and warn when the cap is full.
+
+Nothing open right now.
