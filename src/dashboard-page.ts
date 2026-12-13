@@ -42,6 +42,21 @@ export function dashboardPage(): string {
   label { display:grid; gap:.25rem; } label.check { display:flex; align-items:center; gap:.5rem; }
   .hint { color:var(--dim); font-size:12.5px; }
   .row { display:flex; gap:.6rem; align-items:center; flex-wrap:wrap; }
+  textarea { background:#0b0f0d; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:.45rem .6rem; font:inherit; resize:vertical; }
+  #tab-notes { overflow:auto; padding:1rem; }
+  .notes-wrap { max-width:860px; display:grid; gap:1rem; }
+  .note-add { display:grid; grid-template-columns: 1fr 10rem 7rem 6rem auto; gap:.5rem; }
+  .note-add textarea { grid-column: 1 / -1; }
+  .note-filter { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+  .note-sec h3 { font-size:13px; color:var(--dim); margin:.8rem 0 .3rem; text-transform:uppercase; letter-spacing:.05em; }
+  .note { display:grid; grid-template-columns: auto 1fr auto; gap:.2rem .7rem; padding:.5rem .7rem; border:1px solid var(--line); border-radius:8px; margin-bottom:.4rem; background:var(--panel); }
+  .note.done .ntext { text-decoration: line-through; color:var(--dim); }
+  .note.high { border-color:#4d4320; }
+  .note .ndetails { grid-column: 2 / 3; color:var(--dim); font-size:13px; white-space:pre-wrap; }
+  .note .nmeta { grid-column: 2 / 3; color:var(--dim); font-size:12px; }
+  .note .nact { grid-row: 1 / span 3; grid-column: 3; display:flex; gap:.3rem; align-items:flex-start; }
+  .note .nact button { padding:.2rem .5rem; font-size:12px; }
+  .note .kindtag { font-size:11px; color:var(--warn); margin-right:.4rem; }
   .banner { margin:1rem; padding:.7rem 1rem; border:1px solid #4d4320; border-radius:8px; color:var(--warn); display:none; }
 </style>
 </head>
@@ -50,6 +65,7 @@ export function dashboardPage(): string {
   <h1>ptero<span>-mcp</span></h1>
   <nav role="tablist">
     <button role="tab" data-tab="console" aria-selected="true">Console</button>
+    <button role="tab" data-tab="notes" aria-selected="false">Notes</button>
     <button role="tab" data-tab="post" aria-selected="false">Post update</button>
     <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
   </nav>
@@ -73,6 +89,26 @@ export function dashboardPage(): string {
       <button class="primary" id="send">Send</button>
     </form>
     <div id="msg"></div>
+  </section>
+  <section id="tab-notes">
+    <div class="notes-wrap">
+      <div class="hint">The shared checklist. Claude reads and updates the same list (notes_list, notes_add, notes_update), so goals carry over between sessions. <span id="notespath"></span></div>
+      <form class="note-add" id="noteform" autocomplete="off">
+        <input name="text" maxlength="300" placeholder="New task or note…" aria-label="Text" required>
+        <input name="section" maxlength="60" placeholder="Section (optional)" list="notesections" aria-label="Section">
+        <select name="kind" aria-label="Kind"><option value="task">Task</option><option value="note">Note</option></select>
+        <select name="priority" aria-label="Priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>
+        <button class="primary">Add</button>
+        <textarea name="details" rows="2" maxlength="4000" placeholder="Details: why, how, links (optional)"></textarea>
+      </form>
+      <datalist id="notesections"></datalist>
+      <div class="note-filter">
+        <select id="notestatus" aria-label="Show"><option value="open">Open</option><option value="all">Open and done</option><option value="done">Done</option><option value="archived">Archived</option></select>
+        <input id="notesearch" placeholder="Search…" aria-label="Search">
+        <span class="hint" id="notecount"></span><span id="notemsg" class="hint"></span>
+      </div>
+      <div id="notelist"></div>
+    </div>
   </section>
   <section id="tab-post" class="settings">
     <form id="postform" autocomplete="off">
@@ -286,8 +322,86 @@ export function dashboardPage(): string {
     catch (e) { $('poststate').textContent = e.message; }
   });
 
+  // ---- Notes (shared checklist) ----
+  let noteItems = [];
+  const PRI = { high: 0, normal: 1, low: 2 };
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+  function btn(label, title, fn) { const b = el('button', 'ghost', label); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; }
+  async function notesOp(body) {
+    $('notemsg').textContent = '';
+    try { const r = await api('/api/notes', body); noteItems = r.items; renderNotes(); return true; }
+    catch (e) { $('notemsg').textContent = e.message; return false; }
+  }
+  async function loadNotes() {
+    if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.note')) return; // don't redraw under an edit
+    try { const r = await api('/api/notes'); noteItems = r.items; $('notespath').textContent = 'File: ' + r.path; renderNotes(); }
+    catch (e) { $('notemsg').textContent = e.message; }
+  }
+  function renderNotes() {
+    const status = $('notestatus').value, q = $('notesearch').value.trim().toLowerCase();
+    const shown = noteItems.filter((i) => (status === 'archived' ? i.archived : !i.archived)
+      && (status !== 'open' || !i.done) && (status !== 'done' || i.done)
+      && (!q || (i.text + ' ' + (i.details || '') + ' ' + (i.section || '')).toLowerCase().includes(q)))
+      .sort((a, b) => (a.done - b.done) || (PRI[a.priority] - PRI[b.priority]) || (a.created < b.created ? -1 : 1));
+    const open = noteItems.filter((i) => !i.archived && !i.done).length;
+    $('notecount').textContent = open + ' open · ' + noteItems.filter((i) => !i.archived && i.done).length + ' done';
+    const dl = $('notesections'); dl.replaceChildren();
+    [...new Set(noteItems.map((i) => i.section).filter(Boolean))].sort().forEach((s) => { const o = el('option'); o.value = s; dl.append(o); });
+    const groups = new Map();
+    for (const i of shown) { const k = i.section || 'General'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(i); }
+    const list = $('notelist'); list.replaceChildren();
+    if (!shown.length) list.append(el('div', 'hint', 'Nothing here.'));
+    for (const [sec, items] of groups) {
+      const box = el('div', 'note-sec'); box.append(el('h3', '', sec));
+      for (const i of items) box.append(noteRow(i));
+      list.append(box);
+    }
+  }
+  function noteRow(i) {
+    const row = el('div', 'note' + (i.done ? ' done' : '') + (i.priority === 'high' ? ' high' : ''));
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = i.done; cb.disabled = i.kind === 'note'; cb.title = i.kind === 'note' ? 'A note (nothing to check off)' : 'Done';
+    cb.addEventListener('change', () => notesOp({ op: 'update', id: i.id, done: cb.checked }));
+    const t = el('div', 'ntext');
+    if (i.kind === 'note') t.append(el('span', 'kindtag', 'NOTE'));
+    if (i.priority !== 'normal') t.append(el('span', 'kindtag', i.priority.toUpperCase()));
+    t.append(document.createTextNode(i.text));
+    const act = el('div', 'nact');
+    act.append(btn('Edit', 'Edit', () => editRow(row, i)));
+    if (i.archived) {
+      act.append(btn('Restore', 'Bring it back', () => notesOp({ op: 'update', id: i.id, archived: false })));
+      act.append(btn('Delete', 'Delete for good', () => { if (confirm('Delete this item for good? This cannot be undone.')) notesOp({ op: 'delete', id: i.id }); }));
+    } else act.append(btn('Archive', 'Hide it (can be restored)', () => notesOp({ op: 'update', id: i.id, archived: true })));
+    row.append(cb, t, act);
+    if (i.details) row.append(el('div'), el('div', 'ndetails', i.details));
+    row.append(el('div'), el('div', 'nmeta', i.id + ' · added ' + i.created.slice(0, 10) + ' by ' + i.createdBy + ' · updated ' + i.updated.slice(0, 16).replace('T', ' ') + ' by ' + i.updatedBy + (i.doneAt ? ' · done ' + i.doneAt.slice(0, 10) : '')));
+    return row;
+  }
+  function editRow(row, i) {
+    const f = el('form', 'note-add'); f.autocomplete = 'off';
+    const text = el('input'); text.value = i.text; text.maxLength = 300; text.required = true;
+    const sec = el('input'); sec.value = i.section || ''; sec.placeholder = 'Section'; sec.setAttribute('list', 'notesections');
+    const kind = el('select'); for (const k of ['task', 'note']) { const o = el('option', '', k === 'task' ? 'Task' : 'Note'); o.value = k; kind.append(o); } kind.value = i.kind;
+    const pri = el('select'); for (const k of ['normal', 'high', 'low']) { const o = el('option', '', k[0].toUpperCase() + k.slice(1)); o.value = k; pri.append(o); } pri.value = i.priority;
+    const save = el('button', 'primary', 'Save');
+    const det = el('textarea'); det.rows = 3; det.maxLength = 4000; det.value = i.details || ''; det.placeholder = 'Details';
+    f.append(text, sec, kind, pri, save, det);
+    const cancel = btn('Cancel', 'Cancel', () => renderNotes()); f.append(cancel);
+    f.addEventListener('submit', async (ev) => { ev.preventDefault(); await notesOp({ op: 'update', id: i.id, text: text.value, section: sec.value, kind: kind.value, priority: pri.value, details: det.value }); });
+    row.replaceWith(f); text.focus();
+  }
+  $('noteform').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const ok = await notesOp({ op: 'add', text: f.elements.text.value, section: f.elements.section.value, kind: f.elements.kind.value, priority: f.elements.priority.value, details: f.elements.details.value });
+    if (ok) { f.elements.text.value = ''; f.elements.details.value = ''; f.elements.text.focus(); }
+  });
+  $('notestatus').addEventListener('change', renderNotes);
+  $('notesearch').addEventListener('input', renderNotes);
+
   load(true);
+  loadNotes();
   setInterval(() => load(false), 15000);
+  setInterval(loadNotes, 10000);
 })();
 </script>
 </body>

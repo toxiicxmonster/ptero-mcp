@@ -13,7 +13,7 @@ import { makeZip } from './fixtures/make-fixtures.ts';
 /** A real plugin jar padded past the file-editor cap, so it can only be read through the signed Wings download. */
 const bigJar = (name: string) => makeZip({
   'plugin.yml': `name: ${name}\nversion: 1.0.0\nmain: com.example.${name.toLowerCase()}.Main\n`,
-  'pad.bin': new Uint8Array(EDITOR_CAP * 3).map((_, i) => (i * 7919) % 251),
+  'pad.txt': 'x'.repeat(EDITOR_CAP * 3), // stored, not deflated, so the jar really is this big
 });
 
 const paper = (files: Record<string, string | Uint8Array> = {}) => mockServer('L', 'Paper', {

@@ -2,7 +2,7 @@
 
 import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -12,6 +12,7 @@ import { AuditLog, SessionLimits } from '../src/guards.ts';
 import { Marketplace } from '../src/marketplace.ts';
 import type { Override } from '../src/settings.ts';
 import { registerTools } from '../src/tools.ts';
+import { Notes } from '../src/notes.ts';
 import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
@@ -47,6 +48,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     discordWebhook: opts.webhook ? `${mock.url}/api/webhooks/123/secret-webhook-token` : undefined,
     publicWebhook: opts.publicWebhook ? `${mock.url}/api/webhooks/456/public-webhook-token` : undefined,
     discordAllowHosts: [mock.host],
+    notes: new Notes(join(dirname(auditFile), 'notes.json')), // never the owner's real notes file
   });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'test', version: '0' });
