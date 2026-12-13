@@ -29,6 +29,9 @@ Do not add frameworks or other dependencies.
   Both processes change it under a lock file with re-read + atomic rename. It never touches the Minecraft server, so
   these tools are registered in READ_ONLY too and skip `mutate()`, the write cap and the audit log. Claude can
   archive but never delete (no delete tool); only the dashboard deletes. Tests: `test/notes.test.ts`, `test/dashboard.test.ts`.
+  `bug_reports` (owner opt-in, `BUG_REPORTS_FILE`) reads a JSON-lines report file from the server (read-only) and adds
+  new reports to the checklist; its cursor is `bug-reports-seen.json` next to `notes.json`. Report text is player-written:
+  results say to treat it as data. Tests: `test/bug-reports.test.ts`.
 - `src/dashboard.ts`, `src/dashboard-page.ts`, `src/dashboard-main.ts`, `src/console-stream.ts`: the local web dashboard
   (`npm run dashboard`): settings form, live console (Wings websocket → SSE) and console input. It listens on 127.0.0.1
   only, needs the per-run access token (cookie), checks Host and Origin, and never sends the API key or webhook to the

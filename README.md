@@ -91,6 +91,10 @@ Shared checklist (always registered, even with `READ_ONLY=true`; changes only a 
 `$PTERO_MCP_NOTES`), so they survive between Claude sessions. You edit the same list in the dashboard's
 **Notes** tab. Claude can check items off and archive them but cannot delete them; only the dashboard deletes.
 
+Bug reports (only when the owner sets `BUG_REPORTS_FILE`, or `bugReportsFile` in the settings file, to a `.jsonl`
+file on the server with one report per line, each with an `id`): `bug_reports` returns reports not pulled before and
+adds them to the checklist (section "Bug reports"). It only reads the server; the "seen" cursor is kept locally.
+
 Write (only with `READ_ONLY=false`): `send_command`, `write_file`, `set_server_property`, `install_addon`,
 `update_addons`, `remove_addon`, `backup_then_restart`, `promote_file` (with staging), `upload_plugin` (with
 `LOCAL_UPLOAD_DIR`: a plugin jar from that folder whose SHA-256 matches the hash you give, for plugins that are

@@ -17,7 +17,7 @@ import { KEY, startMockPanel, type MockOptions } from './mock-panel.ts';
 
 export const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
-export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number | 'unlimited'; overrides?: Record<string, Override>; webhook?: boolean; publicWebhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number; backupPolicy?: string; rotate?: boolean }) {
+export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: boolean; maxWrites?: number | 'unlimited'; overrides?: Record<string, Override>; webhook?: boolean; publicWebhook?: boolean; allowServerProperties?: boolean; editServerProperties?: boolean; uploadDir?: string; online?: number; backupPolicy?: string; rotate?: boolean; bugReportsFile?: string }) {
   const mock = await startMockPanel(opts);
   const auditFile = join(mkdtempSync(join(tmpdir(), 'ptero-mcp-test-')), 'audit.jsonl');
   const cfg = loadConfig({
@@ -32,6 +32,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
     ...(opts.uploadDir ? { LOCAL_UPLOAD_DIR: opts.uploadDir } : {}),
     ...(opts.backupPolicy ? { BACKUP_POLICY: opts.backupPolicy } : {}),
     ...(opts.rotate ? { BACKUP_ROTATE: 'true' } : {}),
+    ...(opts.bugReportsFile ? { BUG_REPORTS_FILE: opts.bugReportsFile } : {}),
   });
   const api = new PteroClient({ panelUrl: cfg.panelUrl, clientKey: cfg.clientKey, retries: 0, log: () => {} });
   const market = new Marketplace({ modrinthApi: `${mock.url}/modrinth/v2`, hangarApi: `${mock.url}/hangar/api/v1`, geysermcApi: `${mock.url}/geysermc/v2`, spigetApi: `${mock.url}/spiget/v2`, githubApi: `${mock.url}/github`, essentialsxCi: `${mock.url}/essx`, allowedDownloadHosts: [mock.host] });
@@ -66,6 +67,7 @@ export async function setup(opts: MockOptions & { staging?: boolean; readOnly?: 
       return existsSync(auditFile) ? readFileSync(auditFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
     },
     auditRaw: () => (existsSync(auditFile) ? readFileSync(auditFile, 'utf8') : ''),
+    notesPath: join(dirname(auditFile), 'notes.json'),
     async close() {
       await client.close();
       await mock.close();
