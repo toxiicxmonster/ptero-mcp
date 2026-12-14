@@ -20,6 +20,8 @@ import { AuditLog, checkCommand, GuardError } from './guards.ts';
 import { sendDiscord, splitMessage, validateWebhook } from './notify.ts';
 import { Panel } from './panel.ts';
 import { mergedEnv, readSettings, SettingsSchema, writeSettings, type Settings } from './settings.ts';
+import { NOTE_KINDS, Notes, NotesError, PRIORITIES } from './notes.ts';
+import { dirname, join } from 'node:path';
 
 export interface DashboardOptions {
   settingsPath: string;
@@ -31,6 +33,8 @@ export interface DashboardOptions {
   openSocket?: OpenSocket;
   /** Extra Discord webhook hosts accepted (tests only). */
   webhookAllowHosts?: string[];
+  /** The shared checklist file (default: $PTERO_MCP_NOTES, else notes.json next to the settings file). */
+  notesPath?: string;
 }
 
 interface Runtime {
@@ -49,6 +53,7 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
   let runtime: Runtime | undefined;
   let configError: string | undefined;
   let port = 0;
+  const notes = new Notes(opts.notesPath ?? (env.PTERO_MCP_NOTES?.trim() || join(dirname(opts.settingsPath), 'notes.json')));
 
   function buildRuntime(): void {
     for (const s of Object.values(runtime?.servers ?? {})) s?.stream.stop();
@@ -278,6 +283,37 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
     return out;
   }
 
+  // ---- shared checklist (the owner's side; Claude uses the notes_* tools) ----
+
+  function notesChange(body: any): void {
+    const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+    const kind = NOTE_KINDS.find((k) => k === body?.kind);
+    const priority = PRIORITIES.find((p) => p === body?.priority);
+    const id = str(body?.id) ?? '';
+    switch (body?.op) {
+      case 'add':
+        notes.add({ text: str(body.text) ?? '', details: str(body.details), section: str(body.section), kind, priority }, 'owner');
+        return;
+      case 'update': {
+        const patch: Parameters<Notes['update']>[1] = {};
+        if (str(body.text) !== undefined) patch.text = str(body.text);
+        if (str(body.details) !== undefined) patch.details = str(body.details);
+        if (str(body.section) !== undefined) patch.section = str(body.section);
+        if (typeof body.done === 'boolean') patch.done = body.done;
+        if (typeof body.archived === 'boolean') patch.archived = body.archived;
+        if (kind) patch.kind = kind;
+        if (priority) patch.priority = priority;
+        notes.update(id, patch, 'owner');
+        return;
+      }
+      case 'delete':
+        notes.remove(id);
+        return;
+      default:
+        throw new NotesError('Unknown notes operation.');
+    }
+  }
+
   // ---- server ----
 
   const server: Server = createServer(async (req, res) => {
@@ -299,6 +335,7 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
       if (!sameToken(cookieToken(req))) return send(res, 401, { error: 'Not signed in. Open the link printed in the terminal.' });
 
       if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, stateView());
+      if (req.method === 'GET' && url.pathname === '/api/notes') return send(res, 200, { path: notes.path, items: notes.read() });
 
       if (req.method === 'GET' && url.pathname === '/api/events') {
         const name: ServerName = url.searchParams.get('server') === 'staging' ? 'staging' : 'live';
@@ -323,12 +360,13 @@ export async function startDashboard(opts: DashboardOptions): Promise<{ url: str
         if (url.pathname === '/api/settings') { await saveSettings(body); return send(res, 200, { ok: true, state: stateView() }); }
         if (url.pathname === '/api/post') return send(res, 200, { ok: true, parts: await postUpdate(body) });
         if (url.pathname === '/api/test') return send(res, 200, { ok: true, result: await testConnection() });
+        if (url.pathname === '/api/notes') { notesChange(body); return send(res, 200, { ok: true, path: notes.path, items: notes.read() }); }
       }
       return send(res, 404, { error: 'Not found.' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const safe = runtime ? runtime.api.redact(msg) : msg;
-      send(res, err instanceof GuardError ? 400 : 500, { error: safe });
+      send(res, err instanceof GuardError || err instanceof NotesError ? 400 : 500, { error: safe });
     }
   });
 

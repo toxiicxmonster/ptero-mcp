@@ -20,6 +20,7 @@ export interface Config {
   allowEditServerProperties: boolean; // ALLOW_EDIT_SERVER_PROPERTIES, default false (set_server_property; implies read)
   auditLogPath?: string; // AUDIT_LOG, default <repo>/audit.jsonl
   localUploadDir?: string; // LOCAL_UPLOAD_DIR: absolute folder upload_plugin may read jars from; unset = no upload_plugin
+  bugReportsFile?: string; // BUG_REPORTS_FILE: server path of a JSON-lines bug report file; unset = no bug_reports tool
 }
 
 export class ConfigError extends Error {}
@@ -77,6 +78,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const backupPolicy = parseBackupPolicy(env.BACKUP_POLICY);
 
   const localUploadDir = env.LOCAL_UPLOAD_DIR?.trim() || undefined;
+  const bugReportsFile = env.BUG_REPORTS_FILE?.trim() || undefined;
+  if (bugReportsFile && !/^\/?[A-Za-z0-9_./ -]+\.jsonl$/.test(bugReportsFile)) throw new ConfigError('BUG_REPORTS_FILE must be a server path to a .jsonl file, e.g. /plugins/MyPlugin/bug-reports.jsonl.');
   if (localUploadDir && !isAbsolute(localUploadDir)) throw new ConfigError('LOCAL_UPLOAD_DIR must be an absolute folder path.');
 
   return {
@@ -91,6 +94,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowReadServerProperties: ['ALLOW_READ_SERVER_PROPERTIES', 'ALLOW_EDIT_SERVER_PROPERTIES'].some((k) => env[k]?.trim().toLowerCase() === 'true'),
     auditLogPath: env.AUDIT_LOG?.trim() || undefined,
     localUploadDir,
+    bugReportsFile,
   };
 }
 

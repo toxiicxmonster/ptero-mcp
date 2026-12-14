@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { SocketLike } from '../src/console-stream.ts';
 import { startDashboard } from '../src/dashboard.ts';
+import { Notes } from '../src/notes.ts';
 import { request } from 'node:http';
 import { KEY, mockServer, startMockPanel } from './mock-panel.ts';
 
@@ -201,6 +202,37 @@ test('dashboard: a loaded webhook must be removed before a different one is save
     assert.equal((await h.post('/api/settings', { clearDiscordWebhook: true })).status, 200);
     assert.equal((await h.post('/api/settings', { discordWebhook: 'https://discord.com/api/webhooks/2/new-hook' })).status, 200);
     assert.equal(JSON.parse(readFileSync(h.settingsPath, 'utf8')).updates.discordWebhook, 'https://discord.com/api/webhooks/2/new-hook');
+  } finally {
+    await h.close();
+  }
+});
+
+test('dashboard: Notes tab shares the checklist file with the MCP tools; owner can delete, needs the cookie and same origin', async () => {
+  const h = await setup({ readOnly: true });
+  try {
+    assert.equal((await h.req('/api/notes', { noCookie: true })).status, 401);
+    assert.equal((await h.post('/api/notes', { op: 'add', text: 'x' }, { origin: 'https://evil.example' })).status, 403);
+    const empty = await (await h.req('/api/notes')).json();
+    assert.equal(empty.path, join(dirname(h.settingsPath), 'notes.json'));
+    assert.deepEqual(empty.items, []);
+
+    let r = await (await h.post('/api/notes', { op: 'add', text: 'Bedrock test', section: 'Public beta', priority: 'high' })).json();
+    assert.equal(r.items[0].createdBy, 'owner');
+    // what Claude's notes_* tools would see: the same file
+    const claudeSide = new Notes(empty.path);
+    claudeSide.update('n1', { done: true }, 'claude');
+    r = await (await h.req('/api/notes')).json();
+    assert.equal(r.items[0].done, true);
+    assert.equal(r.items[0].updatedBy, 'claude');
+
+    r = await (await h.post('/api/notes', { op: 'update', id: 'n1', done: false, details: 'Geyser custom items' })).json();
+    assert.equal(r.items[0].done, false);
+    assert.equal(r.items[0].details, 'Geyser custom items');
+    const bad = await h.post('/api/notes', { op: 'add', text: '' });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /must not be empty/);
+    r = await (await h.post('/api/notes', { op: 'delete', id: 'n1' })).json();
+    assert.deepEqual(r.items, []);
   } finally {
     await h.close();
   }
