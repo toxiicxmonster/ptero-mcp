@@ -18,6 +18,12 @@ export interface MockServer {
   backups: { uuid: string; name: string; is_successful: boolean; is_locked: boolean; checksum: string | null; bytes: number; created_at: string; completed_at: string | null }[];
   backupLimit: number;
   failNextBackup?: boolean;
+  /** Cut off this many signed downloads mid-transfer (like a timeout on a slow Wings link). */
+  cutDownloads?: number;
+  /** Drop the connection on this many backup status polls (a network blip while the backup keeps running). */
+  dropBackupPolls?: number;
+  /** Wings download tokens handed out / used: real Wings accepts each signed URL once. */
+  downloadTokens?: { issued: number; used: Set<string> };
   power: string[];
   commands: string[];
   state: string;
@@ -185,9 +191,20 @@ export async function startMockPanel(opts: MockOptions) {
     // ---- Wings signed download/upload (token in query, no API key) ----
     if (p === '/download/file' && req.method === 'GET') {
       if (req.headers.authorization) return send(res, 400, { error: 'API key must not be sent to Wings' });
-      const bytes = opts.servers[url.searchParams.get('server') ?? '']?.files.get(url.searchParams.get('file') ?? '');
-      if (url.searchParams.get('token') !== 'signed' || !bytes) return send(res, 404, {});
-      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const srv = opts.servers[url.searchParams.get('server') ?? ''];
+      const bytes = srv?.files.get(url.searchParams.get('file') ?? '');
+      const token = url.searchParams.get('token') ?? '';
+      if (!token.startsWith('signed') || !bytes) return send(res, 404, {});
+      // Like real Wings: a signed URL is good for one use, even when that use was cut off.
+      const used = (srv!.downloadTokens ??= { issued: 0, used: new Set() }).used;
+      if (used.has(token)) return send(res, 404, { error: 'The requested resource was not found on this server.' });
+      used.add(token);
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length) });
+      if (srv!.cutDownloads) {
+        srv!.cutDownloads--;
+        res.write(bytes.subarray(0, Math.floor(bytes.length / 2)));
+        return void res.destroy();
+      }
       return res.end(bytes);
     }
     if (p === '/upload/file' && req.method === 'POST') {
@@ -245,7 +262,8 @@ export async function startMockPanel(opts: MockOptions) {
     }
     if (sub === '/files/download') {
       if (!s.files.has(norm(q('file')))) return missing(res);
-      return send(res, 200, { object: 'signed_url', attributes: { url: `${base}/download/file?token=signed&server=${m[1]}&file=${encodeURIComponent(norm(q('file')))}` } });
+      const n = ++(s.downloadTokens ??= { issued: 0, used: new Set() }).issued;
+      return send(res, 200, { object: 'signed_url', attributes: { url: `${base}/download/file?token=signed${n}&server=${m[1]}&file=${encodeURIComponent(norm(q('file')))}` } });
     }
     if (sub === '/files/write' && req.method === 'POST') {
       s.files.set(norm(q('file')), await body(req));
@@ -300,6 +318,10 @@ export async function startMockPanel(opts: MockOptions) {
     if (m) {
       const b = s.backups.find((x) => x.uuid === m![1]);
       if (!b) return send(res, 404, {});
+      if (s.dropBackupPolls) { // the connection drops; the backup carries on
+        s.dropBackupPolls--;
+        return void req.socket.destroy();
+      }
       if (!b.completed_at) { // finishes on the first poll
         b.completed_at = new Date().toISOString();
         b.is_successful = !s.failNextBackup;

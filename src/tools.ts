@@ -148,7 +148,15 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
         const key = `${t.id}:/${dir}/${e.name}:${e.size}:${e.modified_at}`;
         const hit = addonCache.get(key);
         if (hit) return hit;
-        const info = readAddon(`${dir}/${e.name}`, await t.panel.readBytes(`/${dir}/${e.name}`));
+        let bytes: Uint8Array;
+        try {
+          bytes = await t.panel.readBytes(`/${dir}/${e.name}`, e.size);
+        } catch (err) {
+          // One unreadable jar must not sink the whole listing (or upload_plugin's validation): report it, don't cache it.
+          const msg = err instanceof Error ? err.message : String(err);
+          return { file: `${dir}/${e.name}`, kind: 'unknown', id: e.name.replace(/\.jar$/i, '').toLowerCase(), name: e.name, version: '?', error: `could not read the jar: ${msg}` } as AddonInfo;
+        }
+        const info = readAddon(`${dir}/${e.name}`, bytes);
         addonCache.set(key, info);
         return info;
       });
@@ -246,7 +254,8 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
     const rotated = cfg.backupRotate ? await rotateOldest(t) : '';
     const b = await t.panel.backupAndWait(backupName(why), deps.backup);
     sessionBackups.set(t.name, b.name);
-    return `${rotated}Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).`;
+    const blips = b.pollErrors ? ` ${b.pollErrors} status check(s) failed on the way (network/panel errors) and were retried.` : '';
+    return `${rotated}Backup "${b.name}" completed (${formatBytes(b.bytes)}, ${b.checksum ?? 'no checksum'}).${blips}`;
   }
 
   /** BACKUP_ROTATE (owner opt-in): if the cap is full, delete the oldest unlocked, finished backup. Locked ones are never touched. */
@@ -292,7 +301,7 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
 
   tool('server_status', { title: 'Server status', description: 'Read-only. Power state, CPU, RAM, disk, uptime and online player count of a server.' }, { server: serverArg }, async ({ server: s }) => {
     const t = target(s);
-    const [details, res] = await Promise.all([t.panel.details(), t.panel.resources()]);
+    const [details, res, backups] = await Promise.all([t.panel.details(), t.panel.resources(), t.panel.listBackups().catch(() => undefined)]);
     const pinged = details.allocation ? await pingFn(details.allocation.host, details.allocation.port).catch(() => undefined) : undefined;
     return json({
       server: t.name,
@@ -304,6 +313,28 @@ export function registerTools(server: McpServer, deps: Deps): string[] {
       uptime: res.uptime ? formatDuration(res.uptime) : '0m',
       players: pinged ? `${pinged.online ?? '?'} / ${pinged.max ?? '?'}` : 'unknown (server list ping failed)',
       version_reported: pinged?.version,
+      backups: backupUsage(backups, details.backupLimit),
+    });
+  });
+
+  tool('list_backups', {
+    title: 'List backups',
+    description: 'Read-only. The server\'s panel backups (name, size, created, locked, finished/failed) and how full the backup cap is. A full cap blocks every change that needs a forced backup, unless the owner turned on BACKUP_ROTATE. This tool never creates, deletes or locks backups.',
+  }, { server: serverArg }, async ({ server: s }) => {
+    const t = target(s);
+    const [details, list] = await Promise.all([t.panel.details(), t.panel.listBackups()]);
+    const sorted = [...list].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    return json({
+      server: t.name,
+      usage: backupUsage(list, details.backupLimit),
+      rotate_when_full: cfg.backupRotate,
+      backups: sorted.map((b) => ({
+        name: b.name,
+        size: formatBytes(b.bytes ?? 0),
+        created: b.created_at,
+        status: !b.completed_at ? 'running' : b.is_successful ? 'ok' : 'failed',
+        locked: b.is_locked,
+      })),
     });
   });
 
@@ -882,4 +913,13 @@ export function readLocalJar(dir: string, file: string, sha256: string): Uint8Ar
   const actual = createHash('sha256').update(bytes).digest('hex');
   if (actual !== sha256.toLowerCase()) throw new GuardError(`Refused: the sha256 of ${file} (${actual}) does not match the one given.`);
   return bytes;
+}
+
+/** "3 / 4 used", with a warning when the cap is full (null when the panel did not answer). */
+export function backupUsage(list: { length: number } | undefined, limit: number | undefined): string | null {
+  if (!list) return null;
+  if (limit === undefined || limit === null) return `${list.length} (no cap reported)`;
+  if (limit === 0) return `${list.length} / 0: backups are disabled for this server`;
+  const full = list.length >= limit;
+  return `${list.length} / ${limit} used${full ? ' (FULL: changes that need a forced backup will be refused unless BACKUP_ROTATE is on)' : ''}`;
 }
